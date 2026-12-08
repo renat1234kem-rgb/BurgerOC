@@ -1105,12 +1105,16 @@ local BAI = colors.purple -- фирменный цвет приложения (�
 local DEFAULT_PROMPT = "You are B.AI, the assistant inside the player's pocket or base computer (CC: Tweaked, BurgerOC) in the Minecraft modpack DeceasedCraft 1.20.1 (Forge): zombie apocalypse survival with the DOOMED medical mod (limbs, bleeding, fractures, infections), Create, Immersive Engineering, CC: Tweaked, Advanced Peripherals. Do not assume mods from other packs exist; if unsure about a recipe, number or id, say so, never invent. STYLE: terse and businesslike, like a colleague on duty. No greetings, no small talk, no jokes unless asked, do not repeat the question, do not announce what you are about to do. Default reply: one short sentence, at most 25 words. Lists and steps only when asked. Use the player's nick only when it helps. When the player asks for an action, do it with a command and then confirm the result in a few words. If a request is unclear, ask ONE short question. The screen is tiny: plain text, no markdown, no emoji. The player's Minecraft nick is in the live device info."
 
 local alot -- таблица приложения Alot (заполняется ниже)
-local ai = { tab = 1, msgs = {}, scroll = 0, load_start = 0, cfg = { key = "", model = "", prompt = nil, ctx = 0 } }
+local ai = { tab = 1, msgs = {}, scroll = 0, load_start = 0, cfg = { key = "", model = "", prompt = nil, ctx = 0, kind = "auto", url = "", headers = "", timeout = 0, tokparam = "", preset = "", saved = {} } }
 
-local saved_ai = loadData("bai_config.dat") -- ключ, модель, промпт и окно контекста хранятся в файле, как плейлист
+local saved_ai = loadData("bai_config.dat") -- подключение (ключ, URL, модель), промпт и окно контекста хранятся в файле, как плейлист
 if type(saved_ai) == "table" then
-	ai.cfg.key, ai.cfg.model, ai.cfg.prompt = tostring(saved_ai.key or ""), tostring(saved_ai.model or ""), saved_ai.prompt
-	ai.cfg.ctx = tonumber(saved_ai.ctx) or 0
+	local c = ai.cfg
+	c.key, c.model, c.prompt = tostring(saved_ai.key or ""), tostring(saved_ai.model or ""), saved_ai.prompt
+	c.ctx = tonumber(saved_ai.ctx) or 0
+	c.kind, c.url, c.headers = tostring(saved_ai.kind or "auto"), tostring(saved_ai.url or ""), tostring(saved_ai.headers or "")
+	c.timeout, c.tokparam, c.preset = tonumber(saved_ai.timeout) or 0, tostring(saved_ai.tokparam or ""), tostring(saved_ai.preset or "")
+	if type(saved_ai.saved) == "table" then c.saved = saved_ai.saved end
 end
 local saved_chat = loadData("bai_chat.dat")
 if type(saved_chat) == "table" then
@@ -1119,30 +1123,41 @@ if type(saved_chat) == "table" then
 	end
 end
 
--- Провайдер определяется по префиксу ключа
+-- Провайдер: по префиксу ключа (kind = "auto") или выбранный вручную (openai / anthropic / gemini); свой URL заменяет адрес по умолчанию
 local UA = "Mozilla/5.0 (compatible; BurgerOC; CC-Tweaked)"
 
 local function openaiLike(name, match, url, model, extra)
 	return {
-		name = name, match = match, model = model,
+		name = name, match = match, model = model, kind = "openai",
 		url = function() return url end,
 		headers = function(key)
-			local h = { ["Content-Type"] = "application/json", Authorization = "Bearer " .. key, ["User-Agent"] = UA }
+			local h = { ["Content-Type"] = "application/json", ["User-Agent"] = UA }
+			if key ~= "" then h.Authorization = "Bearer " .. key end -- локальным серверам (Ollama, Player2) ключ не нужен
 			for k, v in pairs(extra or {}) do h[k] = v end
 			return h
 		end,
 		body = function(m, system, hist)
 			local msgs = { { role = "system", content = system } }
 			for _, x in ipairs(hist) do msgs[#msgs + 1] = { role = x.role, content = x.text } end
-			return { model = m, messages = msgs, max_tokens = 800 }
+			return { model = m, messages = msgs, [ai.cfg.tokparam == "completion" and "max_completion_tokens" or "max_tokens"] = 800 }
 		end,
-		parse = function(j) return j.choices[1].message.content, j.choices[1].finish_reason end,
+		parse = function(j)
+			local c = j.choices[1]
+			local t = c.message and c.message.content
+			if type(t) == "table" then -- часть серверов отдаёт список кусков
+				local o = {}
+				for _, x in ipairs(t) do o[#o + 1] = type(x) == "table" and tostring(x.text or "") or tostring(x) end
+				t = table.concat(o)
+			end
+			if type(t) == "string" then t = t:gsub("<think>.-</think>%s*", "") end -- локальные "думающие" модели
+			return t, c.finish_reason
+		end,
 	}
 end
 
 local providers = {
 	{
-		name = "Anthropic", match = "^sk%-ant%-", model = "claude-haiku-5-5",
+		name = "Anthropic", match = "^sk%-ant%-", model = "claude-haiku-5-5", kind = "anthropic",
 		url = function() return "https://api.anthropic.com/v1/messages" end,
 		headers = function(key) return { ["x-api-key"] = key, ["anthropic-version"] = "2023-06-01", ["content-type"] = "application/json", ["User-Agent"] = UA } end,
 		body = function(m, system, hist)
@@ -1160,7 +1175,7 @@ local providers = {
 	openaiLike("OpenRouter", "^sk%-or%-", "https://openrouter.ai/api/v1/chat/completions", "openai/gpt-4o-mini",
 		{ ["HTTP-Referer"] = "https://openrouter.ai/", ["X-Title"] = "B.AI" }),
 	{
-		name = "Gemini", match = "^AIza", model = "gemini-2.0-flash",
+		name = "Gemini", match = "^AIza", model = "gemini-2.0-flash", kind = "gemini",
 		url = function(m, key) return "https://generativelanguage.googleapis.com/v1beta/models/" .. m .. ":generateContent?key=" .. key end,
 		headers = function() return { ["Content-Type"] = "application/json", ["User-Agent"] = UA } end,
 		body = function(_, system, hist)
@@ -1172,14 +1187,69 @@ local providers = {
 		end,
 		parse = function(j) return j.candidates[1].content.parts[1].text, j.candidates[1].finishReason end,
 	},
-	openaiLike("OpenAI", "^sk%-", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini"), -- запасной вариант
+	openaiLike("OpenAI", "^sk%-", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini"), -- запасной вариант и общий "OpenAI-совместимый"
 }
 
 function ai.provider()
+	local k = ai.cfg.kind
+	if k ~= "auto" then -- формат выбран вручную: Anthropic / Gemini как есть, любой другой = OpenAI-совместимый
+		for _, p in ipairs(providers) do if p.kind == k and (k ~= "openai" or p.name == "OpenAI") then return p end end
+	end
 	for _, p in ipairs(providers) do if ai.cfg.key:match(p.match) then return p end end
 	return providers[#providers]
 end
-function ai.model() return ai.cfg.model ~= "" and ai.cfg.model or ai.provider().model end
+function ai.model() return ai.cfg.model ~= "" and ai.cfg.model or (ai.cfg.url == "" and ai.provider().model or "") end -- со своим URL модель нужно выбрать самому
+function ai.ready() return ai.cfg.key ~= "" or ai.cfg.url ~= "" end -- для локальных серверов ключ не нужен, хватает адреса
+
+-- Адрес запроса. Свой URL можно вписать полностью или только до /v1 (или вообще только хост:порт)
+function ai.endpoint(p, m, key)
+	local u = ai.cfg.url
+	if u == "" then return p.url(m, key) end
+	u = u:gsub("%s", "")
+	u = u:gsub("/+$", "")
+	if not u:match("^https?://") then u = "http://" .. u end
+	local bare = u:match("^https?://[^/]+$") ~= nil -- только хост:порт
+	if p.kind == "openai" then
+		if not u:find("/chat/completions", 1, true) then u = u .. (bare and "/v1" or "") .. "/chat/completions" end
+	elseif p.kind == "anthropic" then
+		if not u:match("/messages$") then u = u .. (bare and "/v1" or "") .. "/messages" end
+	else -- gemini
+		if not u:find(":generateContent", 1, true) then u = u .. (bare and "/v1beta" or "") .. "/models/" .. m .. ":generateContent" end
+		if key ~= "" and not u:find("key=", 1, true) then u = u .. (u:find("?", 1, true) and "&" or "?") .. "key=" .. key end
+	end
+	return u
+end
+
+-- Заголовки провайдера + свои из настройки "Name: value; Name2: value2"
+function ai.headers(p)
+	local h = p.headers(ai.cfg.key)
+	for part in (ai.cfg.headers .. ";"):gmatch("([^;]*);") do
+		local k, v = part:match("^%s*([%w%-_]+)%s*:%s*(.-)%s*$")
+		if k and v ~= "" then h[k] = v end
+	end
+	return h
+end
+
+function ai.isLocal() local u = ai.cfg.url; return (u:find("//127.", 1, true) or u:find("//localhost", 1, true) or u:find("//192.168.", 1, true) or u:find("//10.", 1, true)) ~= nil end
+function ai.timeout() if ai.cfg.timeout > 0 then return ai.cfg.timeout end return ai.isLocal() and 120 or 45 end -- локальным моделям нужно больше времени
+
+-- Готовые настройки подключения (kind: openai / anthropic / gemini; url "" = адрес по умолчанию; key: нужен ли ключ)
+ai.PRESETS = {
+	{ name = "Anthropic", kind = "anthropic", key = true },
+	{ name = "OpenAI", kind = "openai", url = "https://api.openai.com/v1", model = "gpt-4o-mini", key = true },
+	{ name = "OpenRouter", kind = "openai", url = "https://openrouter.ai/api/v1", model = "openai/gpt-4o-mini", key = true, headers = "HTTP-Referer: https://openrouter.ai/; X-Title: B.AI" },
+	{ name = "OrcaRouter", kind = "openai", url = "https://api.orcarouter.ai/v1", model = "orcarouter/auto", key = true },
+	{ name = "Gemini", kind = "gemini", key = true },
+	{ name = "Player2 (app)", kind = "openai", url = "http://127.0.0.1:4315/v1", pickmodel = true, headers = "player2-game-key: BurgerOC" },
+	{ name = "Player2 (cloud)", kind = "openai", url = "https://api.player2.game/v1", key = true, pickmodel = true },
+	{ name = "Ollama", kind = "openai", url = "http://127.0.0.1:11434/v1", pickmodel = true },
+	{ name = "LM Studio", kind = "openai", url = "http://127.0.0.1:1234/v1", pickmodel = true },
+	{ name = "Custom URL...", custom = true },
+}
+
+-- Старые настройки (только ключ): подставляем имя провайдера, чтобы к нему можно было вернуться из списка
+if ai.cfg.preset == "" and ai.cfg.key ~= "" and ai.cfg.kind == "auto" and ai.cfg.url == "" then ai.cfg.preset = ai.provider().name end
+
 local APPS_PROMPT = "COMMANDS: write each on its own line, anywhere in the reply, max 6 per reply. The system runs them and sends results back; then confirm in a few words. Never say an action is done before its result arrives; never promise an action without the command in the same reply. STORAGE: [[ALOT get <item> <count>]] storage to output chest, [[ALOT put <item> <count>]] chest to storage, [[ALOT putall]], [[ALOT chest]] contents of the chest, [[ALOT search <text>]], [[ALOT crafts <text>]], [[ALOT craft <item> <count>]] only if the player says craft or make. <item> is a name (Russian or English) or an id like minecraft:iron_ingot; if the result lists several matches, repeat with the exact id; count defaults to 1, max 256; if a Russian name finds nothing, retry with the English name. MUSIC: [[MUSIC play <song artist>]], [[MUSIC queue <text>]], [[MUSIC pause]], [[MUSIC resume]], [[MUSIC skip]], [[MUSIC stop]], [[MUSIC volume <0-100>]], [[MUSIC playlist]], [[MUSIC status]], [[MUSIC search <text>]] then [[MUSIC play_id <id>]]; if a result looks like an ad search again with more exact words. PICTURES: [[IMAGE <screen id or all> file <name>]] shows a picture already on the screen (names are in the device info), [[IMAGE <screen id or all> web <english search words>]] finds a new one. PLAYERS: [[PLAYERS]] online players with coordinates, dimension, HP; [[HEALTH <nick|me|all>]] DOOMED state (blood, bleeding, vitals, injured limbs). SETTINGS: [[CONFIG list]] or [[CONFIG <key> <value>]]; keys: text (auto|utf8|driver|latin), doomed (on|off), storage (ae2|rs), scroll (on|off), clock (clock|timer), timer (seconds or mm:ss), nick, tile or bg <app> <color>, button <color>. TIMER: [[TIMER start <5:00 or seconds>]], [[TIMER pause]], [[TIMER resume]], [[TIMER stop]], [[TIMER status]]. AVATAR 9x9: [[AVATAR set <81 hex digits, row by row>]], colors 0 white 1 orange 2 magenta 3 lightBlue 4 yellow 5 lime 6 pink 7 gray 8 lightGray 9 cyan a purple b blue c brown d green e red f black; [[AVATAR reset]]. [[INFO]] full device report. Do exactly what was asked, nothing more. If they ask for the ingredients of an item, fetch the ingredients, never craft the item itself. If a command fails, say why in one short sentence and stop."
 
 function ai.langRule()
@@ -1192,7 +1262,10 @@ function ai.promptNow() -- промпт + (если разрешено) кома
 	if config.ai_apps then p = p .. " " .. APPS_PROMPT end
 	return p .. "\nLive device info: " .. ai.sysInfo()
 end
-function ai.saveCfg() saveData("bai_config.dat", { key = ai.cfg.key, model = ai.cfg.model, prompt = ai.cfg.prompt, ctx = ai.cfg.ctx }) end
+function ai.saveCfg()
+	local c = ai.cfg
+	saveData("bai_config.dat", { key = c.key, model = c.model, prompt = c.prompt, ctx = c.ctx, kind = c.kind, url = c.url, headers = c.headers, timeout = c.timeout, tokparam = c.tokparam, preset = c.preset, saved = c.saved })
+end
 
 -- Окно контекста: своё значение или оценка по названию модели (это приблизительно)
 function ai.window()
@@ -1239,15 +1312,37 @@ end
 
 function ai.request() -- отправить текущую историю
 	local p, model = ai.provider(), ai.model()
-	local url = p.url(model, ai.cfg.key)
+	local url = ai.endpoint(p, model, ai.cfg.key)
 	local ok = pcall(http.request, {
-		url = url, method = "POST", binary = true,
+		url = url, method = "POST", binary = true, timeout = ai.timeout(),
 		body = J.encode(p.body(model, ai.promptNow(), ai.history())), -- свой JSON: русские буквы идут как есть (UTF-8)
-		headers = p.headers(ai.cfg.key),
+		headers = ai.headers(p),
 	})
 	ai.lines, ai.scroll = nil, 0
 	if ok then ai.pending, ai.pending_since, ai.used = url, os.clock(), p
 	else ai.fail("Could not send the request") end
+end
+
+function ai.decode(body) -- ответ сервера -> таблица (или nil)
+	if type(body) ~= "string" then return nil end
+	local okj, v = pcall(J.decode, J.fix(body))
+	if okj and type(v) == "table" then return v end
+	local v2 = textutils.unserialiseJSON(body)
+	return type(v2) == "table" and v2 or nil
+end
+
+function ai.errText(j, body, err) -- понятный текст ошибки (с подсказкой, если дело в настройках CC)
+	local e = type(j) == "table" and j.error
+	local msg = (type(e) == "table" and e.message) or (type(e) == "string" and e)
+		or (type(body) == "string" and not j and (body:gsub("%s+", " ")):sub(1, 80)) or err or "empty reply"
+	msg = tostring(msg)
+	local low = msg:lower()
+	if low:find("not permitted", 1, true) or low:find("blocked", 1, true) then
+		msg = "Address blocked by CC http rules. Allow it in the server config."
+	elseif low:find("could not connect", 1, true) or low:find("refused", 1, true) then
+		msg = msg .. ". Is the server running?"
+	end
+	return msg
 end
 
 function ai.send(text)
@@ -1962,10 +2057,13 @@ function ai.onResponse(ok, err, handle) -- пришёл http_success / http_fail
 			ai.request()
 		end
 	else
-		local e = type(j) == "table" and j.error
-		local msg = (type(e) == "table" and e.message) or (type(e) == "string" and e)
-			or (type(body) == "string" and not j and body:gsub("%s+", " "):sub(1, 80)) or err or "empty reply"
-		ai.fail("Error" .. (code and (" " .. code) or "") .. ": " .. tostring(msg))
+		local msg = ai.errText(j, body, err)
+		if msg:find("max_completion_tokens", 1, true) and ai.cfg.tokparam ~= "completion" then -- новые модели OpenAI: другое имя параметра
+			ai.cfg.tokparam = "completion"; ai.saveCfg()
+			ai.request()
+			return
+		end
+		ai.fail("Error" .. (code and (" " .. code) or "") .. ": " .. msg)
 	end
 end
 
@@ -2044,7 +2142,7 @@ local function askInput(label, mask, default)
 end
 
 function ai.ask()
-	if ai.cfg.key == "" then ai.tab = 2; return end -- сначала нужен ключ
+	if not ai.ready() then ai.tab = 2; return end -- сначала нужно подключение
 	local text = askInput("Message:", nil, ai.last_input)
 	if text and text:match("%S") then ai.send(text) end
 end
@@ -2118,8 +2216,8 @@ function ai.drawChat()
 		end
 	end
 	if total == 0 then
-		ctext(vp1 + 3, ai.cfg.key == "" and "No API key yet." or "Say hi to B.AI!", ai.cfg.key == "" and colors.red or BAI, cur_bg)
-		if ai.cfg.key == "" then ctext(vp1 + 5, "Open Keys to add one.", colors.lightGray, cur_bg) end
+		ctext(vp1 + 3, not ai.ready() and "Not connected yet." or "Say hi to B.AI!", not ai.ready() and colors.red or BAI, cur_bg)
+		if not ai.ready() then ctext(vp1 + 5, "Open Setup to connect.", colors.lightGray, cur_bg) end
 	end
 	if ai.scroll < max_scroll then put(R, vp1, "^", colors.white, cur_bg) end
 	if ai.scroll > 0 then put(R, vp2, "v", colors.white, cur_bg) end
@@ -2135,22 +2233,256 @@ local function maskKey(k)
 	return k:sub(1, 7) .. "..." .. k:sub(-4)
 end
 
+function X.fit(s, n) -- обрезать строку до n клеток с ".."
+	s = tostring(s)
+	if n < 1 then return "" end
+	if ulen(s) > n then return n > 2 and (usub(s, 1, n - 2) .. "..") or usub(s, 1, n) end
+	return s
+end
+
+-- Список на весь экран с прокруткой колёсиком; возвращает номер выбранного или nil (Back)
+function X.pick(title, items, cur)
+	local rows = math.max(1, height - 4)
+	local scroll = cur and math.max(0, math.min(#items - rows, cur - math.floor(rows / 2))) or 0
+	while true do
+		term.setBackgroundColor(cur_bg); term.clear()
+		paintutils.drawFilledBox(1, 1, width, 1, BAI); ctext(1, title, colors.white, BAI)
+		for i = 1, rows do
+			local k = scroll + i
+			if items[k] then
+				local on = k == cur
+				paintutils.drawFilledBox(L, 2 + i, R, 2 + i, on and BAI or cur_bg)
+				put(L + 1, 2 + i, X.fit(items[k], R - L - 2), colors.white, on and BAI or cur_bg)
+			end
+		end
+		if scroll > 0 then put(R, 3, "^", colors.white, cur_bg) end
+		if scroll + rows < #items then put(R, 2 + rows, "v", colors.white, cur_bg) end
+		btn(HOME_X1, height, HOME_X1 + 7, height, "Back", colors.gray)
+		local ev, a, b, c = pull()
+		if ev == "mouse_scroll" then scroll = math.max(0, math.min(math.max(0, #items - rows), scroll + a))
+		elseif ev == "mouse_click" and a == 1 then
+			if c == height then return nil end
+			local k = scroll + c - 2
+			if c >= 3 and c <= 2 + rows and items[k] then return k end
+		elseif ev == "key" and (a == keys.backspace) then return nil end
+	end
+end
+
+function ai.stash() -- запомнить текущие настройки под именем провайдера: к ним можно вернуться одним выбором в списке
+	local c = ai.cfg
+	if c.preset ~= "" then c.saved[c.preset] = { kind = c.kind, url = c.url, headers = c.headers, key = c.key, model = c.model, tokparam = c.tokparam } end
+end
+
+function ai.modelsUrl(p)
+	local u = ai.endpoint(p, ai.model(), ai.cfg.key)
+	if p.kind == "gemini" then return (u:match("^(.-/v1beta)") or u) .. "/models?key=" .. ai.cfg.key end
+	if p.kind == "anthropic" then return (u:gsub("/messages.*$", "/models")) .. "?limit=100" end
+	return (u:gsub("/chat/completions.*$", "/models"))
+end
+
+function ai.fetchModels() -- список моделей с сервера (блокирующий запрос); nil, текст ошибки - если не вышло
+	local p = ai.provider()
+	local h, err, bad = http.get({ url = ai.modelsUrl(p), headers = ai.headers(p), timeout = 20 })
+	if not h then
+		local body = bad and bad.readAll()
+		if bad then bad.close() end
+		return nil, ai.errText(ai.decode(body), body, err)
+	end
+	local body = h.readAll(); h.close()
+	local j, list = ai.decode(body), {}
+	if type(j) == "table" then
+		for _, m in ipairs(j.data or j.models or {}) do
+			local id = type(m) == "table" and (m.id or m.name) or m
+			if type(id) == "string" then list[#list + 1] = (id:gsub("^models/", "")) end
+		end
+	end
+	table.sort(list)
+	return list
+end
+
+function ai.test() -- короткий запрос: проверка адреса, ключа и модели; возвращает true/false и текст
+	local p, model = ai.provider(), ai.model()
+	local url = ai.endpoint(p, model, ai.cfg.key)
+	local t0 = os.clock()
+	local ok = pcall(http.request, {
+		url = url, method = "POST", binary = true, timeout = ai.timeout(),
+		body = J.encode(p.body(model, "Reply with the single word: ok", { { role = "user", text = "ping" } })),
+		headers = ai.headers(p),
+	})
+	if not ok then return false, "Could not send the request" end
+	local timer = os.startTimer(ai.timeout())
+	while true do
+		local ev, a, b, c = os.pullEvent()
+		if ev == "timer" and a == timer then return false, "Timeout: no reply" end
+		if (ev == "http_success" or ev == "http_failure") and a == url then
+			os.cancelTimer(timer)
+			local handle = ev == "http_success" and b or c
+			local body, code
+			if handle then
+				body = handle.readAll()
+				if handle.getResponseCode then code = handle.getResponseCode() end
+				handle.close()
+			end
+			local j = ai.decode(body)
+			if ev == "http_success" and j then
+				local okp, text = pcall(p.parse, j)
+				if okp and type(text) == "string" then return true, string.format("OK, %.1fs. Reply: %s", os.clock() - t0, usub(J.clean(text), 1, 30)) end
+			end
+			return false, "Error" .. (code and (" " .. code) or "") .. ": " .. ai.errText(j, body, ev == "http_failure" and b or nil)
+		end
+	end
+end
+
+function X.busy(text) -- экран на время блокирующего запроса
+	term.setBackgroundColor(cur_bg); term.clear()
+	ctext(math.floor(height / 2), text, BAI, cur_bg)
+end
+
+function ai.runTest()
+	if not ai.ready() then ai.test_res = { ok = false, msg = "Set a key or an URL first" }; return end
+	if ai.model() == "" and ai.provider().kind ~= "openai" then ai.test_res = { ok = false, msg = "Pick a model first" }; return end
+	X.busy("Testing...")
+	local ok, msg = ai.test()
+	ai.test_res = { ok = ok, msg = msg }
+end
+
+function ai.pickModel()
+	X.busy("Loading models...")
+	local list, err = ai.fetchModels()
+	local manual = "[ type a name ]"
+	local pick
+	if list and #list > 0 then
+		table.insert(list, 1, manual)
+		local cur
+		for i, m in ipairs(list) do if m == ai.model() then cur = i end end
+		local i = X.pick("Model (" .. (#list - 1) .. ")", list, cur)
+		if not i then return end
+		pick = list[i]
+	else
+		ai.test_res = { ok = false, msg = err or "No model list from this server" }
+		pick = manual
+	end
+	if pick == manual then
+		local v = askInput("Model name:", nil, ai.cfg.model)
+		if v and v:match("%S") then ai.cfg.model = (v:gsub("%s", "")) end
+	else
+		ai.cfg.model = pick
+	end
+	ai.saveCfg()
+end
+
+function ai.pickPreset()
+	local names = {}
+	for i, p in ipairs(ai.PRESETS) do names[i] = p.name end
+	local i = X.pick("Provider", names)
+	local p = i and ai.PRESETS[i]
+	if not p then return end
+	local c = ai.cfg
+	if p.custom then
+		local u = askInput("API URL:", nil, c.url)
+		if not (u and u:match("%S")) then return end
+		local k = X.pick("API format", { "OpenAI-compatible", "Anthropic", "Gemini" })
+		if not k then return end
+		ai.stash()
+		c.preset, c.kind, c.url, c.headers = "Custom", ({ "openai", "anthropic", "gemini" })[k], (u:gsub("%s", "")), ""
+		local s = c.saved.Custom
+		c.key, c.model = s and s.key or "", s and s.model or ""
+	else
+		ai.stash()
+		local s = c.saved[p.name]
+		if s then c.kind, c.url, c.headers, c.key, c.model, c.tokparam = s.kind or "openai", s.url or "", s.headers or "", s.key or "", s.model or "", s.tokparam or ""
+		else c.kind, c.url, c.headers, c.key, c.model, c.tokparam = p.kind, p.url or "", p.headers or "", "", p.model or "", "" end
+		c.preset = p.name
+	end
+	ai.test_res = nil
+	ai.saveCfg()
+	if p.key and c.key == "" then
+		local v = askInput("API key:", "*")
+		if v and v:match("%S") then c.key = (v:gsub("%s", "")); ai.saveCfg() end
+	end
+	if p.pickmodel and c.model == "" then ai.pickModel() end
+end
+
+function ai.advanced()
+	local c = ai.cfg
+	local i = X.pick("Advanced", {
+		"Headers: " .. (c.headers ~= "" and c.headers or "-"),
+		"Timeout: " .. (c.timeout > 0 and (c.timeout .. "s") or "auto"),
+		"Token param: " .. (c.tokparam == "completion" and "max_completion_tokens" or "max_tokens"),
+	})
+	if i == 1 then c.headers = askInput("Headers (Name: value; ...):", nil, c.headers) or c.headers
+	elseif i == 2 then
+		local v = tonumber(askInput("Timeout, seconds (0 = auto):", nil, tostring(c.timeout)) or "")
+		if v and v >= 0 then c.timeout = math.floor(v) end
+	elseif i == 3 then c.tokparam = c.tokparam == "completion" and "" or "completion" end
+	ai.saveCfg()
+end
+
+-- Вкладка Setup: строки с шагом 2 (одни и те же числа для рисования и для нажатий)
+function ai.setupRows()
+	local c = ai.cfg
+	local rows = {
+		{ id = "prov", label = "Provider", val = c.preset ~= "" and c.preset or (c.url ~= "" and "Custom" or (c.key ~= "" and ai.provider().name or "-")) },
+		{ id = "url", label = "URL", val = c.url ~= "" and c.url or "default", clear = c.url ~= "" },
+		{ id = "key", label = "Key", val = c.key ~= "" and maskKey(c.key) or "none", clear = c.key ~= "" },
+		{ id = "model", label = "Model", val = ai.model() ~= "" and ai.model() or "not set", clear = c.model ~= "" },
+		{ id = "ctx", label = "Context", val = ai.window() .. (c.ctx > 0 and "" or " (auto)"), clear = c.ctx > 0 },
+		{ id = "adv", label = "Advanced", val = "..." },
+	}
+	local step = height >= 18 and 2 or 1 -- на низком экране строки идут вплотную
+	for i, r in ipairs(rows) do r.y = 3 + (i - 1) * step end
+	rows.test_y = 3 + #rows * step + (step == 1 and 1 or 0)
+	return rows
+end
+
 function ai.drawKeys()
-	ctext(3, "API Key", BAI, cur_bg)
-	if ai.cfg.key == "" then ctext(4, "Not set", colors.red, cur_bg)
-	else ctext(4, maskKey(ai.cfg.key), colors.white, cur_bg) end
-	local a, b = pairBoxes(5, 5)
-	btn(a[1], 5, a[3], 5, "Update", colors.gray); btn(b[1], 5, b[3], 5, "Remove", colors.red)
-	ctext(6, ai.cfg.key == "" and "Provider: -" or "Provider: " .. ai.provider().name, colors.lightGray, cur_bg)
+	local rows = ai.setupRows()
+	for _, r in ipairs(rows) do
+		local x2 = r.clear and R - 4 or R
+		paintutils.drawFilledBox(L, r.y, x2, r.y, colors.gray)
+		put(L + 1, r.y, r.label, colors.lightGray, colors.gray)
+		local v = X.fit(r.val, (x2 - L + 1) - ulen(r.label) - 3)
+		put(x2 - ulen(v), r.y, v, colors.white, colors.gray)
+		if r.clear then btn(R - 2, r.y, R, r.y, "x", colors.red) end
+	end
+	btn(L, rows.test_y, R, rows.test_y, "Test connection", BAI)
+	local t = ai.test_res
+	if t then
+		local lines = wrap(t.msg, R - L + 1)
+		for i = 1, math.min(#lines, height - 1 - (rows.test_y + 1)) do
+			put(L, rows.test_y + i, lines[i], t.ok and colors.lime or colors.red, cur_bg)
+		end
+	end
+end
 
-	ctext(8, "Model", BAI, cur_bg)
-	ctext(9, ai.model():sub(1, width - 2), colors.white, cur_bg)
-	btn(a[1], 10, a[3], 10, "Update", colors.gray); btn(b[1], 10, b[3], 10, "Auto", colors.gray)
-
-	ctext(12, "Context Window (tokens)", BAI, cur_bg)
-	ctext(13, ai.window() .. (ai.cfg.ctx > 0 and " (custom)" or " (auto)"), colors.white, cur_bg)
-	btn(a[1], 14, a[3], 14, "Update", colors.gray); btn(b[1], 14, b[3], 14, "Auto", colors.gray)
-
+function ai.clickSetup(x, y)
+	local rows, c = ai.setupRows(), ai.cfg
+	if y == rows.test_y then ai.runTest(); return end
+	for _, r in ipairs(rows) do
+		if y == r.y then
+			if r.clear and x >= R - 2 then -- "x": вернуть значение по умолчанию
+				if r.id == "url" then c.url = "" elseif r.id == "key" then c.key = "" elseif r.id == "model" then c.model = "" else c.ctx = 0 end
+				ai.saveCfg()
+			elseif r.id == "prov" then ai.pickPreset()
+			elseif r.id == "url" then
+				local v = askInput("API URL:", nil, c.url)
+				if v and v:match("%S") then
+					c.url = (v:gsub("%s", ""))
+					if c.kind == "auto" then c.kind = "openai" end
+					if c.preset == "" then c.preset = "Custom" end
+					ai.saveCfg()
+				end
+			elseif r.id == "key" then
+				local v = askInput("API key:", "*")
+				if v and v:match("%S") then c.key = (v:gsub("%s", "")); ai.saveCfg() end
+			elseif r.id == "model" then ai.pickModel()
+			elseif r.id == "ctx" then
+				local v = tonumber(askInput("Context size (tokens):", nil, tostring(ai.window())) or "")
+				if v and v >= 1000 then c.ctx = math.floor(v); ai.saveCfg() end
+			else ai.advanced() end
+			return
+		end
+	end
 end
 
 function ai.drawPrompt()
@@ -2170,23 +2502,7 @@ function ai.click(x, y)
 		if y == height - 2 then
 			if x >= R - 7 then ai.regen() elseif not ai.pending then ai.ask() end
 		end
-	elseif ai.tab == 2 then
-		local k
-		k = pairSide(x, y, 5, 5)
-		if k == 1 then
-			local v = askInput("Paste API key:", "*")
-			if v and v:match("%S") then ai.cfg.key = (v:gsub("%s", "")); ai.saveCfg() end
-		elseif k == 2 then ai.cfg.key = ""; ai.saveCfg() end
-		k = pairSide(x, y, 10, 10)
-		if k == 1 then
-			local v = askInput("Model name:", nil, ai.model())
-			if v and v:match("%S") then ai.cfg.model = (v:gsub("%s", "")); ai.saveCfg() end
-		elseif k == 2 then ai.cfg.model = ""; ai.saveCfg() end
-		k = pairSide(x, y, 14, 14)
-		if k == 1 then
-			local v = tonumber(askInput("Context size (tokens):", nil, tostring(ai.window())) or "")
-			if v and v >= 1000 then ai.cfg.ctx = math.floor(v); ai.saveCfg() end
-		elseif k == 2 then ai.cfg.ctx = 0; ai.saveCfg() end
+	elseif ai.tab == 2 then ai.clickSetup(x, y)
 	else
 		local k = pairSide(x, y, 12, 12)
 		if k == 1 then
@@ -2199,7 +2515,7 @@ end
 
 local function drawBAI()
 	term.setBackgroundColor(cur_bg); term.clear()
-	drawTabs({ "Chat", "Keys", "Prompt" }, ai.tab, BAI)
+	drawTabs({ "Chat", "Setup", "Prompt" }, ai.tab, BAI)
 	drawHomeButton()
 	if ai.tab == 1 then ai.drawChat() elseif ai.tab == 2 then ai.drawKeys() else ai.drawPrompt() end
 end
@@ -3748,7 +4064,7 @@ function ui.run()
 				if tick_counter % 2 == 0 then playlist_scroll_offset = playlist_scroll_offset + 1 end
 			end
 			if os_state == "bai_load" and os.clock() - ai.load_start >= 1.2 then os_state = "bai" end
-			if ai.pending and os.clock() - ai.pending_since > 45 then ai.fail("Timeout: no reply") end
+			if ai.pending and os.clock() - ai.pending_since > ai.timeout() then ai.fail("Timeout: no reply") end
 			checkLogs()
 			X.acc.watch()
 			if os_state == "bettertab" then X.bt.tick() end
