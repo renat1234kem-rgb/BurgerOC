@@ -5,8 +5,7 @@
 -- opts.mouse_offset    {x=, y=} если ОС нарисована в окне внутри большого терминала
 return function(opts)
 opts = opts or {}
-local api_base_url = "https://ipod-2to6magyna-uc.a.run.app/"
-local version = "2.1"
+local net = require("burgernet") -- общая библиотека: файлы, русский текст, музыка, сеть
 local username = opts.username or "Player"
 local ui = {}
 
@@ -31,6 +30,7 @@ local config = {
 	nick = "",                   -- ник игрока в Minecraft (аккаунт: приветствие, аватар, обращение B.AI)
 	avatar = nil,                -- свой аватар 3x3: 9 hex-символов палитры (рисуется в Config -> My avatar)
 	profile_ts = 0,              -- когда профиль менялся в последний раз (для синхронизации телефон <-> ПК)
+	health_alarm = true,         -- предупреждать на рабочем столе о своём кровотечении / остановке сердца (данные BetterTab)
 	tab_doomed = true,           -- BetterTab: показывать данные панели здоровья Doomed (off = только координаты)
 	debug_text = false,          -- B.AI показывает байты ответа (для поиска проблем с русским текстом)
 	unicode = "auto",            -- текст: "auto" (определить), "on" (UTF-8, мод Unicode Support), "driver" (русские буквы через драйвер cyrillic.lua и ресурспак) или "off" (только латиница)
@@ -41,18 +41,7 @@ local config = {
 }
 
 -- === Хелперы ===
-local function saveData(file, data)
-	local f = io.open(file, "w")
-	if f then f:write(textutils.serialise(data)); f:close() end
-end
-
-local function loadData(file)
-	if not fs.exists(file) then return nil end
-	local f = io.open(file, "r")
-	if not f then return nil end
-	local d = f:read("*a"); f:close()
-	return textutils.unserialise(d)
-end
+local loadData, saveData = net.load, net.save
 
 local light = { [colors.white] = true, [colors.lightGray] = true, [colors.yellow] = true, [colors.lime] = true, [colors.pink] = true, [colors.lightBlue] = true }
 local function contrast(c) return light[c] and colors.black or colors.white end -- читаемый цвет текста на фоне c
@@ -93,20 +82,13 @@ local function detectUnicode() -- пишем русскую букву: если
 	return ok and r or false
 end
 
--- Длина строки в БАЙТАХ. В этой сборке (мод Unicode) оператор # на строке с русскими буквами возвращает число СИМВОЛОВ,
--- а не байтов. Все циклы вида "for i = 1, #s" и "s:sub(1, #s)" обрывались примерно на 60% текста. Здесь считаем честно.
-local function blen(s)
-	local n = #s
-	while s:byte(n + 1) do n = n + 1 end
-	return n
-end
+-- Длина в БАЙТАХ и длина UTF-8 символа: см. burgernet.lua (оператор # с модом Unicode может считать символы)
+local blen, charLen = net.blen, net.charLen
 
 local function hasHigh(s) -- есть ли байты 128+ (без шаблонов: диапазоны для байтов 128+ работают ненадёжно)
 	for i = 1, blen(s) do if s:byte(i) > 127 then return true end end
 	return false
 end
-
-local function charLen(b) return b >= 240 and 4 or (b >= 224 and 3 or (b >= 192 and 2 or 1)) end -- длина UTF-8 символа по первому байту
 
 local function uchars(s) -- список символов строки (в режиме Unicode символ = 1-4 байта)
 	local t = {}
@@ -141,9 +123,9 @@ end
 -- Текст строго по центру коробки. Для точного центра высота коробки должна быть нечётной,
 -- а длина текста — одной чётности с шириной коробки.
 local function drawCenteredText(x1, y1, x2, y2, text, textColor, bgColor)
-	local startX = x1 + math.floor(((x2 - x1 + 1) - ulen(text)) / 2)
-	local startY = y1 + math.floor((y2 - y1) / 2)
-	put(math.max(x1, startX), startY, text, textColor, bgColor)
+	local w = x2 - x1 + 1
+	if ulen(text) > w then text = usub(text, 1, w) end -- длинный текст не вылезает за коробку
+	put(x1 + math.floor((w - ulen(text)) / 2), y1 + math.floor((y2 - y1) / 2), text, textColor, bgColor)
 end
 
 local function ctext(y, text, fg, bg) drawCenteredText(1, y, width, y, text, fg, bg) end -- по центру экрана
@@ -180,12 +162,7 @@ local function marquee(text, maxLen, offset) -- бегущая строка (off
 	return usub(text, 1, maxLen)
 end
 
--- "2:05 · Автор" -> "Автор"
-local function cleanArtist(a)
-	a = tostring(a or "")
-	a = a:gsub("^%d+:%d%d[%s\183\194]*", ""):gsub("^\226\128\162%s*", "")
-	return a
-end
+local cleanArtist = net.cleanArtist -- "2:05 · Автор" -> "Автор"
 
 -- Экран CC показывает только Latin-1. Весь входящий текст (ответы ИИ, поиск, склад) чистим:
 -- кириллицу транслитерируем, эмодзи превращаем в смайлы, буквы с диакритикой упрощаем до латиницы
@@ -477,31 +454,7 @@ function J.clean(s)
 	return table.concat(out)
 end
 
--- Нижний регистр с русскими буквами (string.lower их не понимает)
-function J.lower(s)
-	local out, i, n = {}, 1, blen(s)
-	while i <= n do
-		local b = s:byte(i)
-		if b < 128 then
-			local j = i
-			while j < n and s:byte(j + 1) < 128 do j = j + 1 end
-			out[#out + 1] = s:sub(i, j):lower()
-			i = j + 1
-		elseif b == 208 and i < n then
-			local c = s:byte(i + 1)
-			if c >= 144 and c <= 159 then out[#out + 1] = string.char(208, c + 32)     -- А-П -> а-п
-			elseif c >= 160 and c <= 175 then out[#out + 1] = string.char(209, c - 32) -- Р-Я -> р-я
-			elseif c == 129 then out[#out + 1] = string.char(209, 145)                  -- Ё -> ё
-			else out[#out + 1] = s:sub(i, i + 1) end
-			i = i + 2
-		else
-			local l = charLen(b)
-			out[#out + 1] = s:sub(i, i + l - 1)
-			i = i + l
-		end
-	end
-	return table.concat(out)
-end
+J.lower = net.lower -- нижний регистр с русскими буквами
 
 -- ИИ иногда отвечает "сейчас достану...", но команды [[...]] не пишет, и диалог на этом заканчивается.
 -- Короткий ответ с обещанием действия и без команды ловим по корням слов.
@@ -516,30 +469,32 @@ function J.promise(text)
 	return false
 end
 
-function J.fix(s) return s end -- (оставлено для совместимости: проверка показала, что ответы приходят в нормальном UTF-8)
-
--- === Конфиг (старый формат bg_color подхватывается) ===
-local saved = loadData("burgeroc_config.dat")
-if type(saved) == "table" then
-	if saved.btn_color then config.btn_color = saved.btn_color end
-	if saved.bg_color then config.bg.desktop = saved.bg_color end
-	if saved.scroll_text ~= nil then config.scroll_text = saved.scroll_text end
-	if saved.clock_mode then config.clock_mode = saved.clock_mode end
-	if saved.storage == "rs" or saved.storage == "ae2" then config.storage = saved.storage end
-	if saved.alot_mod ~= nil then config.alot_mod = saved.alot_mod and true or false end
-	if saved.ai_apps ~= nil then config.ai_apps = saved.ai_apps and true or false
-	elseif saved.ai_alot ~= nil then config.ai_apps = saved.ai_alot and true or false end
-	if saved.tab_doomed ~= nil then config.tab_doomed = saved.tab_doomed and true or false end
-	if type(saved.nick) == "string" and saved.nick:match("^[%w_]+$") then config.nick = saved.nick end
-	if type(saved.avatar) == "string" and #saved.avatar == 81 and not saved.avatar:find("%X") then config.avatar = saved.avatar:lower() end
-	if tonumber(saved.profile_ts) then config.profile_ts = tonumber(saved.profile_ts) end
-	if saved.debug_text ~= nil then config.debug_text = saved.debug_text and true or false end
-	if saved.unicode == "on" or saved.unicode == "off" or saved.unicode == "auto" or saved.unicode == "driver" then config.unicode = saved.unicode end
-	if tonumber(saved.timer_secs) then config.timer_secs = tonumber(saved.timer_secs) end
-	for _, key in ipairs({ "bg", "tile" }) do
-		if type(saved[key]) == "table" then
-			for k, v in pairs(saved[key]) do if config[key][k] ~= nil then config[key][k] = v end end
+-- === Конфиг ===
+-- Настройки из файла или с другого устройства: берутся только правильные значения
+function ui.apply(d)
+	local allowed = { storage = { rs = 1, ae2 = 1 }, clock_mode = { clock = 1, timer = 1 }, unicode = { auto = 1, on = 1, off = 1, driver = 1 } }
+	for k, v in pairs(d) do
+		if k == "bg" or k == "tile" then
+			if type(v) == "table" then
+				for app, c in pairs(v) do if config[k][app] ~= nil and type(c) == "number" then config[k][app] = c end end
+			end
+		elseif k == "nick" then
+			if type(v) == "string" and (v == "" or v:match("^[%w_]+$")) then config.nick = v end
+		elseif k == "avatar" then
+			if type(v) == "string" then config.avatar = (#v == 81 and not v:find("%X")) and v:lower() or nil end
+		elseif allowed[k] then
+			if allowed[k][v] then config[k] = v end
+		elseif config[k] ~= nil and type(config[k]) == type(v) then
+			config[k] = v
 		end
+	end
+end
+do
+	local saved = loadData("burgeroc_config.dat")
+	if type(saved) == "table" then
+		if saved.ai_apps == nil then saved.ai_apps = saved.ai_alot end -- старые названия настроек
+		if saved.bg_color then config.bg.desktop = saved.bg_color end
+		ui.apply(saved)
 	end
 end
 local function saveConfig()
@@ -564,8 +519,6 @@ local function saveLocalPlaylist() if cache_playlist then saveData("phone_playli
 
 local t = cache_playlist and loadData("phone_playlist.dat")
 if type(t) == "table" and #t > 0 then current_state.default_playlist = t end
-if #current_state.default_playlist == 0 then
-end
 
 local history = {}
 local function saveHistory()
@@ -597,7 +550,7 @@ end
 local last_search, search_results = nil, nil
 local search_error, is_searching = false, false
 local in_search_result, clicked_result = false, nil
-local selected = nil -- выбранный индекс в списках Playlist / Queue (открыт диалог)
+local selected = nil -- { i = номер, it = трек }: открыт диалог в списке Playlist / Queue
 
 -- === MeatShow: состояние (приходит с receiver'а) ===
 local show_mode, meat_image, meat_count, meat_scale = 1, nil, 0, nil
@@ -680,14 +633,8 @@ local function timerLeft()
 end
 
 local function beep(local_only) -- сигнал: свои колонки, а если их нет (телефон) — колонки базы (кроме local_only)
-	local sps = { peripheral.find("speaker") }
-	if #sps == 0 then
-		if not local_only then pcall(rednet.broadcast, { cmd = "beep" }, "burger_alert") end
-		return
-	end
-	for _, sp in ipairs(sps) do
-		for _, p in ipairs({ 12, 16, 19 }) do pcall(sp.playNote, "bell", 3, p) end
-	end
+	if peripheral.find("speaker") then net.chime()
+	elseif not local_only then pcall(rednet.broadcast, { cmd = "beep" }, "burger_alert") end
 end
 
 local function timerToggle()
@@ -795,19 +742,33 @@ local function drawWelcome()
 	btn(mid - bwid / 2 + 1, title + 3 + g, mid + bwid / 2, title + 5 + g, "TAP TO START", colors.gray)
 end
 
+function X.mini() -- показывать ли мини-плеер: есть трек, связь с главным ПК и место под плитками
+	local c = current_state
+	return c.now_playing ~= nil and not c.sleeping and os.clock() - (c.link_at or -99) <= 20
+		and home_items[#home_items].y2 < height
+end
+
 local function drawHome()
 	term.setBackgroundColor(cur_bg); term.clear()
 	local bar = config.btn_color
 	if clock.done and math.floor(os.clock() * 2) % 2 == 0 then bar = colors.red end -- таймер сработал: шапка мигает
+	local alarm = X.bt.alarm
+	if alarm and math.floor(os.clock() * 2) % 2 == 0 then bar = colors.red end
 	cur_bar = bar
 	term.setCursorPos(1, 1); term.setBackgroundColor(bar); term.clearLine()
 	put(L, 1, headerTime(), contrast(bar), bar)
-	ctext(1, "BurgerOC", contrast(bar), bar)
+	ctext(1, alarm or "BurgerOC", contrast(bar), bar)
 	if logs.unread > 0 then -- есть непрочитанные аварии: нажми, чтобы открыть журнал
 		local t = " ! " .. logs.unread .. " "
 		put(width - #t, 1, t, colors.white, colors.red)
 	end
 	for _, it in ipairs(home_items) do btn(it.x1, it.y1, it.x2, it.y2, it.label, config.tile[it.state]) end
+	if X.mini() then -- мини-плеер в нижней строке: пауза, название, следующий
+		local c = current_state
+		btn(L, height, L + 3, height, c.playing and "||" or ">", colors.gray)
+		btn(R - 3, height, R, height, ">>", colors.gray)
+		put(L + 5, height, marquee(asciiClean(tostring(c.now_playing.name or "")), R - L - 9, scroll_offset), c.playing and colors.lime or colors.lightGray, cur_bg)
+	end
 end
 
 -- Вкладки: ячейки одинаковой ширины, симметрично; активная подсвечена целиком
@@ -997,6 +958,7 @@ local function drawList(title, emptyText)
 
 	local max_scroll = math.max(0, #list - visible_slots)
 	local scroll = math.min(scrolls[tab], max_scroll)
+	scrolls[tab] = scroll -- список мог укоротиться: нажатия должны считать от того же места, что и рисунок
 	for i = 1, visible_slots do
 		local idx, it = i + scroll, list[i + scroll]
 		if it then
@@ -1011,7 +973,7 @@ local function drawPlaylist()
 	drawBurgerfyHeader(); drawHomeButton()
 	drawList("Playlist:", "Playlist is empty.")
 	if not selected then btn(R - 6, 3, R, 3, "Shuffle", colors.gray) end
-	local it = selected and current_state.default_playlist[selected]
+	local it = selected and selected.it
 	if it then
 		drawDialog("Playlist Track:", tostring(it.name or ""), {
 			{ "Play now", colors.blue }, { "Play from here", colors.blue },
@@ -1024,7 +986,7 @@ local function drawQueue()
 	drawBurgerfyHeader(); drawHomeButton()
 	drawList("Up next (" .. #current_state.queue .. "):", "Queue is empty.")
 	put(R - 4, 3, "Clear", colors.white, colors.red)
-	local it = selected and current_state.queue[selected]
+	local it = selected and selected.it
 	if it then
 		drawDialog("Queue Track:", tostring(it.name or ""), {
 			{ "Play now", colors.blue }, { "Remove track", colors.red }, cancel_opt })
@@ -1069,7 +1031,7 @@ function MS.draw() -- вкладка Single: у каждого экрана св
 	local list = MS.list()
 	if #list == 0 then
 		ctext(5, "No screens found yet.", colors.lightGray, cur_bg)
-		ctext(6, "Tap Single again in a moment.", colors.lightGray, cur_bg)
+		ctext(6, "Tap Single again soon.", colors.lightGray, cur_bg)
 		return
 	end
 	for i, e in ipairs(list) do
@@ -1115,6 +1077,9 @@ if type(saved_ai) == "table" then
 	c.kind, c.url, c.headers = tostring(saved_ai.kind or "auto"), tostring(saved_ai.url or ""), tostring(saved_ai.headers or "")
 	c.timeout, c.tokparam, c.preset = tonumber(saved_ai.timeout) or 0, tostring(saved_ai.tokparam or ""), tostring(saved_ai.preset or "")
 	if type(saved_ai.saved) == "table" then c.saved = saved_ai.saved end
+	-- gemini-2.0-flash отключён Google: сохранённый выбор заменяется моделью по умолчанию
+	if c.model == "gemini-2.0-flash" then c.model = "" end
+	for _, s in pairs(c.saved) do if s.model == "gemini-2.0-flash" then s.model = "" end end
 end
 local saved_chat = loadData("bai_chat.dat")
 if type(saved_chat) == "table" then
@@ -1139,7 +1104,7 @@ local function openaiLike(name, match, url, model, extra)
 		body = function(m, system, hist)
 			local msgs = { { role = "system", content = system } }
 			for _, x in ipairs(hist) do msgs[#msgs + 1] = { role = x.role, content = x.text } end
-			return { model = m, messages = msgs, [ai.cfg.tokparam == "completion" and "max_completion_tokens" or "max_tokens"] = 800 }
+			return { model = m, messages = msgs, [ai.cfg.tokparam == "completion" and "max_completion_tokens" or "max_tokens"] = 1200 }
 		end,
 		parse = function(j)
 			local c = j.choices[1]
@@ -1163,7 +1128,7 @@ local providers = {
 		body = function(m, system, hist)
 			local msgs = {}
 			for _, x in ipairs(hist) do msgs[#msgs + 1] = { role = x.role, content = x.text } end
-			return { model = m, max_tokens = 500, system = system, messages = msgs }
+			return { model = m, max_tokens = 1200, system = system, messages = msgs }
 		end,
 		parse = function(j)
 			local out = {}
@@ -1175,7 +1140,7 @@ local providers = {
 	openaiLike("OpenRouter", "^sk%-or%-", "https://openrouter.ai/api/v1/chat/completions", "openai/gpt-4o-mini",
 		{ ["HTTP-Referer"] = "https://openrouter.ai/", ["X-Title"] = "B.AI" }),
 	{
-		name = "Gemini", match = "^AIza", model = "gemini-2.0-flash", kind = "gemini",
+		name = "Gemini", match = "^AIza", model = "gemini-3.5-flash-lite", kind = "gemini",
 		url = function(m, key) return "https://generativelanguage.googleapis.com/v1beta/models/" .. m .. ":generateContent?key=" .. key end,
 		headers = function() return { ["Content-Type"] = "application/json", ["User-Agent"] = UA } end,
 		body = function(_, system, hist)
@@ -1183,9 +1148,13 @@ local providers = {
 			for _, x in ipairs(hist) do
 				contents[#contents + 1] = { role = x.role == "assistant" and "model" or "user", parts = { { text = x.text } } }
 			end
-			return { contents = contents, systemInstruction = { parts = { { text = system } } }, generationConfig = { maxOutputTokens = 500 } }
+			return { contents = contents, systemInstruction = { parts = { { text = system } } }, generationConfig = { maxOutputTokens = 2048 } } -- у "думающих" моделей рассуждения входят в лимит
 		end,
-		parse = function(j) return j.candidates[1].content.parts[1].text, j.candidates[1].finishReason end,
+		parse = function(j)
+			local out, c = {}, j.candidates[1]
+			for _, part in ipairs(c.content.parts) do if type(part.text) == "string" and not part.thought then out[#out + 1] = part.text end end
+			return table.concat(out), c.finishReason
+		end,
 	},
 	openaiLike("OpenAI", "^sk%-", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini"), -- запасной вариант и общий "OpenAI-совместимый"
 }
@@ -1297,10 +1266,12 @@ function ai.history() -- то, что уходит в запрос: послед
 	return hist
 end
 
-function ai.ctxUsed() -- примерная оценка в токенах (символов / 4)
+function ai.ctxUsed() -- примерная оценка в токенах (символов / 4); пересчёт не чаще раза в 2 с
+	if ai.lines and ai.ctx_of == ai.lines and os.clock() - ai.ctx_at < 2 then return ai.ctx_val end
 	local chars = #ai.promptNow()
 	for _, m in ipairs(ai.history()) do chars = chars + #m.text + 16 end
-	return math.ceil(chars / 4)
+	ai.ctx_of, ai.ctx_at, ai.ctx_val = ai.lines, os.clock(), math.ceil(chars / 4)
+	return ai.ctx_val
 end
 
 function ai.fail(msg) -- ошибка: сообщение пользователя возвращаем в поле ввода, чтобы не печатать заново
@@ -1325,7 +1296,7 @@ end
 
 function ai.decode(body) -- ответ сервера -> таблица (или nil)
 	if type(body) ~= "string" then return nil end
-	local okj, v = pcall(J.decode, J.fix(body))
+	local okj, v = pcall(J.decode, body)
 	if okj and type(v) == "table" then return v end
 	local v2 = textutils.unserialiseJSON(body)
 	return type(v2) == "table" and v2 or nil
@@ -1391,14 +1362,14 @@ for _, st in ipairs({ "готово", "включил", "достал", "выд�
 	"изменил", "поменял", "done", "got it", "started", "turned", "set to", "playing " }) do J.stems[#J.stems + 1] = st end
 
 local function findInPlaylist(text)
-	local t = text:lower()
+	local t = J.lower(text)
 	for _, it in ipairs(current_state.default_playlist) do
-		if tostring(it.name or ""):lower():find(t, 1, true) or tostring(it.artist or ""):lower():find(t, 1, true) then return it end
+		if J.lower(tostring(it.name or "")):find(t, 1, true) or J.lower(tostring(it.artist or "")):find(t, 1, true) then return it end
 	end
 end
 
 function ai.musicList(query) -- результаты поиска в интернете (до 8 штук, без плейлистов)
-	local resp = http.get({ url = api_base_url .. "?v=" .. version .. "&search=" .. textutils.urlEncode(query), binary = true })
+	local resp = http.get({ url = net.API .. "&search=" .. textutils.urlEncode(query), binary = true })
 	if not resp then return nil, "search failed" end
 	local body = resp.readAll(); resp.close()
 	local ok, list = pcall(J.decode, body)
@@ -1416,7 +1387,7 @@ function ai.musicList(query) -- результаты поиска в интер�
 end
 
 function ai.isJunk(r) -- реклама и "поддержи на Patreon"
-	local t = (tostring(r.name) .. " " .. tostring(r.artist or "")):lower()
+	local t = J.lower(tostring(r.name) .. " " .. tostring(r.artist or ""))
 	for _, w in ipairs({ "patreon", "patron", "donate", "subscribe", "support me", "my channel" }) do
 		if t:find(w, 1, true) then return true end
 	end
@@ -1425,11 +1396,11 @@ end
 
 function ai.bestResult(list, query) -- больше всего слов запроса в названии; рекламу пропускаем
 	local words = {}
-	for w in query:lower():gmatch("%S+") do if #w > 2 then words[#words + 1] = w end end
+	for w in J.lower(query):gmatch("%S+") do if #w > 2 then words[#words + 1] = w end end
 	local best, bs
 	for _, r in ipairs(list) do
 		if not ai.isJunk(r) then
-			local t = (tostring(r.name) .. " " .. tostring(r.artist or "")):lower()
+			local t = J.lower(tostring(r.name) .. " " .. tostring(r.artist or ""))
 			local sc = 0
 			for _, w in ipairs(words) do if t:find(w, 1, true) then sc = sc + 1 end end
 			if not bs or sc > bs then best, bs = r, sc end
@@ -1548,9 +1519,9 @@ function ai.craftAllowed() -- крафт только если игрок сам
 	for i = #ai.msgs, 1, -1 do
 		local m = ai.msgs[i]
 		if m.role == "user" and not m.hidden then
-			local t = m.text:lower()
-			for _, w in ipairs({ "craft", "make ", "крафт", "Крафт", "КРАФТ", "сделай", "Сделай", "создай", "Создай" }) do
-				if t:find(w, 1, true) or m.text:find(w, 1, true) then return true end
+			local t = J.lower(m.text)
+			for _, w in ipairs({ "craft", "make ", "крафт", "сделай", "создай" }) do
+				if t:find(w, 1, true) then return true end
 			end
 			return false
 		end
@@ -2018,7 +1989,6 @@ function ai.onResponse(ok, err, handle) -- пришёл http_success / http_fail
 	end
 	local j
 	if body then
-		body = J.fix(body)
 		local okj, v = pcall(J.decode, body)
 		j = okj and v or textutils.unserialiseJSON(body)
 	end
@@ -2071,7 +2041,7 @@ end
 -- Свой ввод строки вместо read(): стандартный read() считает позицию курсора в байтах, а русская буква — это 2 байта,
 -- поэтому набранные буквы перемешивались ("Привет" превращалось в "ПÑ"). Здесь строка хранится списком символов.
 -- x, y — где начинается поле, w — его ширина в клетках; mask = "*" для ключей
-function X.readLine(x, y, w, mask, default)
+function X.readLine(x, y, w, mask, default, stop) -- nil = ввод отменён (нажали мимо поля или stop() стал true)
 	local chars = {}
 	for _, ch in ipairs(uchars(tostring(default or ""))) do chars[#chars + 1] = ch end
 	local pos, scroll = #chars, 0
@@ -2099,7 +2069,11 @@ function X.readLine(x, y, w, mask, default)
 	local shift, ctrl, pend, last = false, false, {}, nil
 	while true do
 		draw()
-		local ev, p = os.pullEvent()
+		local ev, p, _, my = pull()
+		if (ev == "mouse_click" and math.abs(my - y) > 1) or (stop and stop()) then
+			term.setCursorBlink(false)
+			return nil
+		end
 		if ev == "char" or ev == "paste" then
 			if last then last.cancel = true; last = nil end -- символ пришёл от системы: русская буква не нужна
 			for _, e in ipairs(pend) do -- русские буквы, нажатые раньше этого символа, должны встать раньше него
@@ -2134,11 +2108,11 @@ function X.readLine(x, y, w, mask, default)
 	return table.concat(chars)
 end
 
-local function askInput(label, mask, default)
+local function askInput(label, mask, default, stop)
 	paintutils.drawFilledBox(1, height - 3, width, height - 1, BAI)
 	put(2, height - 3, label, colors.white, BAI)
 	paintutils.drawFilledBox(2, height - 2, width - 1, height - 2, colors.black)
-	return X.readLine(3, height - 2, width - 4, mask, default)
+	return X.readLine(3, height - 2, width - 4, mask, default, stop)
 end
 
 function ai.ask()
@@ -2340,6 +2314,7 @@ end
 
 function ai.runTest()
 	if not ai.ready() then ai.test_res = { ok = false, msg = "Set a key or an URL first" }; return end
+	if ai.pending then ai.test_res = { ok = false, msg = "Wait for the chat reply first" }; return end
 	if ai.model() == "" and ai.provider().kind ~= "openai" then ai.test_res = { ok = false, msg = "Pick a model first" }; return end
 	X.busy("Testing...")
 	local ok, msg = ai.test()
@@ -2500,7 +2475,7 @@ function ai.click(x, y)
 	if y == 1 then ai.tab = tabAt(x, 3); return end
 	if ai.tab == 1 then
 		if y == height - 2 then
-			if x >= R - 7 then ai.regen() elseif not ai.pending then ai.ask() end
+			if x >= R - 7 then ai.regen() elseif not ai.pending and not ai.cq then ai.ask() end
 		end
 	elseif ai.tab == 2 then ai.clickSetup(x, y)
 	else
@@ -2509,7 +2484,10 @@ function ai.click(x, y)
 			local v = askInput("System prompt:", nil, ai.cfg.prompt)
 			if v and v:match("%S") then ai.cfg.prompt = v; ai.saveCfg() end
 		elseif k == 2 then ai.cfg.prompt = nil; ai.saveCfg()
-		elseif y == 14 then ai.msgs, ai.lines, ai.scroll, ai.last_input = {}, nil, 0, nil; ai.saveChat() end
+		elseif y == 14 then -- вместе с чатом отменяются ожидаемый ответ и команды
+			ai.msgs, ai.lines, ai.scroll, ai.last_input, ai.pending, ai.cq, ai.cmd_rid = {}, nil, 0, nil, nil, nil, nil
+			ai.saveChat()
+		end
 	end
 end
 
@@ -2643,8 +2621,9 @@ function alot.drawChest()
 	local n = #(alot.chest or {})
 	local status = alot.err or (alot.loading and "Loading..." or (alot.chest_src == "ledger" and (n .. " types (from the log)") or (n .. " item types")))
 	ctext(4, usub(status, 1, width - 2), alot.err and colors.red or colors.lightGray, cur_bg)
-	for i, it in ipairs(alot.chest or {}) do
-		if i > alot.vis() then break end
+	alot.chest_top = math.max(0, math.min(alot.chest_top or 0, n - alot.vis()))
+	for i = 1, math.min(n - alot.chest_top, alot.vis()) do
+		local it = alot.chest[i + alot.chest_top]
 		put(L, 4 + i, marquee(asciiClean(tostring(it.d)), R - L - 6, math.floor(playlist_scroll_offset / 2)), colors.white, cur_bg)
 		put(R - 5, 4 + i, string.format("%6s", fmtK(it.c or 0)), colors.yellow)
 	end
@@ -2733,7 +2712,7 @@ function acc.valid(nick) return type(nick) == "string" and #nick >= 3 and #nick 
 
 function acc.snapshot() -- что синхронизируется (язык текста, отладка и таймер остаются у каждого устройства свои)
 	local d = { avatar = config.avatar or "" }
-	for _, k in ipairs({ "nick", "btn_color", "scroll_text", "storage", "alot_mod", "ai_apps", "tab_doomed", "clock_mode" }) do d[k] = config[k] end
+	for _, k in ipairs({ "nick", "btn_color", "scroll_text", "storage", "alot_mod", "ai_apps", "tab_doomed", "health_alarm", "clock_mode" }) do d[k] = config[k] end
 	d.bg, d.tile = config.bg, config.tile
 	return d
 end
@@ -2755,18 +2734,7 @@ function ui.profile(m) -- профиль с другого устройства 
 	if type(m) ~= "table" or m.from == os.getComputerID() or type(m.data) ~= "table" then return end
 	local ts = tonumber(m.ts) or 0
 	if ts <= (config.profile_ts or 0) then return end -- у нас такой же или новее
-	local d = m.data
-	if type(d.nick) == "string" and (d.nick == "" or acc.valid(d.nick)) then config.nick = d.nick end
-	if type(d.avatar) == "string" then config.avatar = (#d.avatar == 81 and not d.avatar:find("%X")) and d.avatar:lower() or nil end
-	if type(d.btn_color) == "number" then config.btn_color = d.btn_color end
-	for _, k in ipairs({ "scroll_text", "alot_mod", "ai_apps", "tab_doomed" }) do if type(d[k]) == "boolean" then config[k] = d[k] end end
-	if d.storage == "rs" or d.storage == "ae2" then config.storage = d.storage end
-	if d.clock_mode == "clock" or d.clock_mode == "timer" then config.clock_mode = d.clock_mode end
-	for _, key in ipairs({ "bg", "tile" }) do
-		if type(d[key]) == "table" then
-			for k, v in pairs(d[key]) do if config[key][k] ~= nil and type(v) == "number" then config[key][k] = v end end
-		end
-	end
+	ui.apply(m.data)
 	config.profile_ts = ts
 	acc.last = textutils.serialise(acc.snapshot())
 	saveData("burgeroc_config.dat", config) -- сохраняем без повторной рассылки, иначе устройства будут пересылать друг другу бесконечно
@@ -2787,7 +2755,9 @@ function X.setup() -- первый запуск: ключ сети, затем �
 	acc.last = textutils.serialise(acc.snapshot())
 	if not acc.net.isSet() then
 		page("Your network", "Pick a network key. Use the SAME key on your phone, base PC and other computers. Friends with another key stay separate from you. Empty = open network.")
-		acc.net.setKey(askInput("Network key:", nil, "") or "")
+		local k
+		repeat k = askInput("Network key:", nil, "") until k -- случайное нажатие мимо не должно выбрать открытую сеть
+		acc.net.setKey(k)
 	end
 	pcall(rednet.broadcast, { from = os.getComputerID() }, "profile_req") -- вдруг другое наше устройство уже знает ник
 	if (config.nick or "") == "" then
@@ -2799,7 +2769,8 @@ function X.setup() -- первый запуск: ключ сети, затем �
 	end
 	while (config.nick or "") == "" do
 		page("Who are you?", "Type your Minecraft nick exactly (3-16 letters, digits or _). It is used for your greeting, your avatar and how B.AI addresses you.")
-		local v = askInput("Nick:", nil, "")
+		-- ник мог прийти с другого устройства, пока открыт этот экран: тогда он закрывается сам
+		local v = askInput("Nick:", nil, "", function() return (config.nick or "") ~= "" end)
 		if acc.valid(v) then config.nick = v; saveConfig() end
 	end
 	ui.pushProfile()
@@ -3027,7 +2998,10 @@ function bt.req(cmd, extra)
 end
 
 function bt.refresh()
-	if bt.view == "detail" and bt.sel then bt.req("detail", { name = bt.sel }) else bt.req("players") end
+	if bt.view == "detail" and bt.sel then
+		bt.req("detail", { name = bt.sel })
+		pcall(rednet.broadcast, { cmd = "players", rid = "aiR" .. os.getComputerID() .. ":0", doomed = false }, "tab_req")
+	else bt.req("players") end
 end
 
 function bt.open() -- при входе в приложение
@@ -3042,6 +3016,13 @@ function ui.tab(m) -- ответ сервера (\"tab_res\")
 		if m.rid:sub(1, 3) == "aiR" then
 			if m.cmd == "players" and m.ok then bt.players, bt.players_at = m.players or {}, os.clock() end
 		elseif ai.cmd_rid and m.rid == ai.cmd_rid then ai.cmdResult(m) end
+		return
+	end
+	if type(m.rid) == "string" and m.rid:sub(1, 5) == "watch" then
+		if m.rid == bt.watch_rid and m.ok and type(m.doomed) == "table" then
+			bt.watch_seen = os.clock()
+			bt.onHealth(bt.danger(m.doomed))
+		end
 		return
 	end
 	if m.rid == "avatar" then -- ответ сервера на сохранение аватара
@@ -3082,6 +3063,41 @@ function bt.tick() -- вызывается 4 раза в секунду, пок�
 	end
 end
 
+function bt.openSelf() -- сразу панель своего игрока
+	bt.view, bt.sel, bt.detail, bt.dscroll, bt.openLimbs = "detail", config.nick, nil, 0, {}
+	bt.refresh()
+end
+
+function bt.watch() -- раз в 10 с спрашиваем у сервера BetterTab своё состояние
+	if not (config.health_alarm and config.tab_doomed and config.nick ~= "") then bt.alarm = nil; return end
+	if os.clock() - (bt.watch_at or -99) < 10 then return end
+	if bt.watch_at and os.clock() - (bt.watch_seen or -99) > 35 then bt.alarm = nil end -- сервер молчит: не держать старую тревогу
+	bt.watch_at = os.clock()
+	bt.watch_rid = "watch" .. os.getComputerID() .. ":" .. math.floor(bt.watch_at * 20)
+	pcall(rednet.broadcast, { cmd = "detail", name = config.nick, doomed = true, rid = bt.watch_rid }, "tab_req")
+end
+
+function bt.danger(d) -- что опасно прямо сейчас (или nil)
+	local v = d.v or {}
+	for _, f in ipairs(d.flags or {}) do if f == "inCardiacArrest" then return "CARDIAC ARREST" end end
+	if (v.bleedExt or 0) + (v.bleedInt or 0) > 0.05 then return "BLEEDING" end
+	if (v.bloodVolume or 5) < 3 then return "LOW BLOOD" end
+	if (v.consciousness or 100) < 30 then return "FAINTING" end
+end
+
+function bt.away(p) -- "150m NE": расстояние и сторона света от тебя (только в одном измерении)
+	local me = (config.nick or ""):lower()
+	if not p or not p.x or p.n and p.n:lower() == me then return nil end
+	for _, m in ipairs(bt.players or {}) do
+		if m.n:lower() == me and m.x and m.d == p.d then
+			local dx, dz = p.x - m.x, p.z - m.z
+			local angle = math.deg((math.atan2 or math.atan)(dx, -dz)) % 360 -- 0 = север (-Z), 90 = восток (+X)
+			local dirs = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" }
+			return math.floor(math.sqrt(dx * dx + dz * dz) + 0.5) .. "m " .. dirs[math.floor((angle + 22.5) / 45) % 8 + 1]
+		end
+	end
+end
+
 -- === Список игроков ===
 function bt.rows() return math.max(1, math.floor((height - 4) / 4)) end -- на игрока 3 строки и пустая
 
@@ -3111,7 +3127,8 @@ function bt.drawList()
 		if p.x then put(tx, y + 1, usub(string.format("%d, %d, %d", math.floor(p.x), math.floor(p.y), math.floor(p.z)), 1, tw), colors.yellow, cur_bg)
 		else put(tx, y + 1, "position unknown", colors.gray, cur_bg) end
 		local hp = p.hp and ("HP " .. bt.num(p.hp)) or ""
-		put(tx, y + 2, usub(bt.dim(p.d), 1, tw - #hp - 1), colors.lightGray, cur_bg)
+		local away = bt.away(p)
+		put(tx, y + 2, usub(away or bt.dim(p.d), 1, tw - #hp - 1), away and colors.cyan or colors.lightGray, cur_bg)
 		if hp ~= "" then put(R - #hp + 1, y + 2, hp, bt.hpColor(p), cur_bg) end
 	end
 
@@ -3316,7 +3333,8 @@ function bt.drawDetail()
 	local p = bt.detail and bt.detail.p
 	if p and p.x then
 		ctext(2, usub(string.format("%.1f, %.1f, %.1f", p.x, p.y, p.z), 1, width - 2), colors.yellow, cur_bg)
-		local t = bt.dim(p.d) .. (p.hp and (" - HP " .. bt.num(p.hp)) or "")
+		local p2 = { n = bt.sel, x = p.x, z = p.z, d = p.d }
+		local t = (bt.away(p2) or bt.dim(p.d)) .. (p.hp and (" - HP " .. bt.num(p.hp)) or "")
 		ctext(3, usub(t, 1, width - 2), colors.lightGray, cur_bg)
 	elseif bt.detail then
 		ctext(2, "Player offline?", colors.red, cur_bg)
@@ -3491,11 +3509,16 @@ local function addLog(kind, who, msg)
 	if kind == "fatal" or kind == "down" then beep(true) end
 end
 
+function X.bt.onHealth(alarm) -- новая опасность: запись в журнал и сигнал
+	if alarm and alarm ~= X.bt.alarm then addLog("warn", "health", alarm); beep() end
+	X.bt.alarm = alarm
+end
+
 function X.acc.watch() -- в журнал: мы игнорируем сообщения устройств без нашего ключа (частая причина "ничего не работает")
 	local st = X.acc.net.stats
-	if st.dropped > 0 and (X.acc.warned == nil or os.clock() - X.acc.warned > 600) then
+	if st.last and (X.acc.warned == nil or os.clock() - X.acc.warned > 600) then
 		X.acc.warned = os.clock()
-		addLog("warn", "network", "Ignoring " .. st.dropped .. " msgs from devices with another key or none (last: " .. tostring(st.last) .. ")")
+		addLog("warn", "network", "Ignoring devices with another key or none (last: " .. tostring(st.last) .. ")")
 	end
 end
 
@@ -3631,6 +3654,7 @@ function X.sysItems()
 		{ kind = "btn", id = "alotmod", text = config.alot_mod and "Mod ID: show" or "Mod ID: hide", bg = config.alot_mod and colors.green or colors.gray },
 		{ kind = "head", text = "BetterTab" },
 		{ kind = "btn", id = "tabdoomed", text = config.tab_doomed and "Doomed data: on" or "Doomed data: off", bg = config.tab_doomed and colors.green or colors.gray },
+		{ kind = "btn", id = "alarm", text = config.health_alarm and "Health alarm: on" or "Health alarm: off", bg = config.health_alarm and colors.green or colors.gray },
 		{ kind = "head", text = "B.AI" },
 		{ kind = "btn", id = "aiapps", text = config.ai_apps and "AI apps: yes" or "AI apps: off", bg = config.ai_apps and colors.green or colors.gray },
 		{ kind = "btn", id = "debug", text = config.debug_text and "Debug bytes: on" or "Debug bytes: off", bg = config.debug_text and colors.green or colors.gray },
@@ -3696,7 +3720,7 @@ function X.sysAct(id)
 		local v = askInput("Minecraft nick:", nil, config.nick)
 		if X.acc.valid(v) then config.nick = v; saveConfig(); X.bt.pushAvatar() end
 	elseif id == "netkey" then
-		local v = askInput("New key (all your devices):", nil, X.acc.net.key())
+		local v = askInput("New network key:", nil, X.acc.net.key())
 		if v ~= nil then
 			X.acc.net.changeKey(v) -- сообщает остальным устройствам с нашим ключом и меняет у себя
 			pcall(rednet.broadcast, { from = os.getComputerID() }, "profile_req") -- подтянуть профиль с устройств с этим же ключом
@@ -3707,6 +3731,7 @@ function X.sysAct(id)
 		addLog(ok and "ok" or "warn", "network", (ok and "Test OK: " or "Test FAILED: ") .. text)
 	elseif id == "myavatar" then X.bt.openAvatar()
 	elseif id == "tabdoomed" then config.tab_doomed = not config.tab_doomed; saveConfig(); X.bt.detail = nil; X.bt.refresh()
+	elseif id == "alarm" then config.health_alarm = not config.health_alarm; saveConfig()
 	elseif id == "aiapps" then config.ai_apps = not config.ai_apps; saveConfig()
 	elseif id == "debug" then config.debug_text = not config.debug_text; saveConfig() end
 end
@@ -3792,16 +3817,24 @@ function ui.meat(message) -- состояние MeatShow ("meatshow_state"): о�
 	if os_state == "meatshow" then os.queueEvent("redraw_os") end
 end
 
+function ui.net(m, protocol) -- сообщение из сети для интерфейса
+	if type(m) ~= "table" then return end
+	local h = ({ music_sync = ui.sync, meatshow_state = ui.meat, alot_res = ui.alot, tab_res = ui.tab,
+		profile_sync = ui.profile, profile_req = ui.profileReq })[protocol]
+	if h then h(m)
+	elseif protocol == "burger_log" or protocol == "burger_beat" then ui.log(m, protocol) end
+end
+
 local function executeSearch(query)
 	if not query or query == "" then return end
 	query = tostring(query); last_search = query
 	addQueryToHistory(query, query)
 	is_searching, search_results, search_error, find_scroll = true, nil, false, 0
 	redraw()
-	local response = http.get({ url = api_base_url .. "?v=" .. version .. "&search=" .. textutils.urlEncode(query), binary = true })
+	local response = http.get({ url = net.API .. "&search=" .. textutils.urlEncode(query), binary = true })
 	is_searching = false
 	if response then
-		search_results = textutils.unserialiseJSON(response.readAll())
+		search_results = ai.decode(response.readAll())
 		response.close()
 		if search_results then
 			for _, r in ipairs(search_results) do
@@ -3865,13 +3898,14 @@ local function clickList(x, y)
 		if tab == 3 and y == 3 and x >= R - 6 then send("shuffle_playlist"); return end
 		for i = 1, visible_slots do
 			local row = 5 + (i - 1) * 2
-			if list[i + scrolls[tab]] and (y == row or y == row + 1) then selected = i + scrolls[tab]; break end
+			local k = i + scrolls[tab]
+			if list[k] and (y == row or y == row + 1) then selected = { i = k, it = list[k] }; break end
 		end
 	else
 		local acts = tab == 3 and { "play_now", "play_playlist", "add_queue", "play_next", "remove_from_playlist" } or { "queue_play", "remove_from_queue" }
 		local idx = dialogIndex(y, #acts + 1)
 		if idx then
-			if idx <= #acts then send(acts[idx], { index = selected, item = list[selected] }) end
+			if idx <= #acts then send(acts[idx], { index = selected.i, item = selected.it }) end -- main_pc сверит номер по id
 			selected = nil
 		end
 	end
@@ -4000,7 +4034,7 @@ local function clickMeat(x, y)
 		end
 		for i, e in ipairs(MS.list()) do
 			local y0 = 3 + (i - 1) * 3
-			if y >= y0 and y <= y0 + 1 then meat_sel = e.id end
+			if y0 + 1 <= height - 4 and y >= y0 and y <= y0 + 1 then meat_sel = e.id end
 		end
 		return
 	end
@@ -4026,7 +4060,13 @@ local function handleClick(x, y)
 		in_search_result, selected = false, nil
 	elseif os_state == "welcome" then os_state = "home"
 	elseif os_state == "home" then
-		if y == 1 and logs.unread > 0 and x >= width - 8 then os_state, config_tab = "config", 3 -- журнал
+		if y == height and X.mini() then
+			if x <= L + 3 then send((current_state.playing or current_state.paused) and "pause" or "toggle")
+			elseif x >= R - 3 then send("skip")
+			else os_state, tab = "burgerfy", 1 end
+		elseif y == 1 and X.bt.alarm and x > 7 and x < width - 8 then -- тревога в шапке: открыть свои показатели
+			os_state = "bettertab"; X.bt.open(); X.bt.openSelf()
+		elseif y == 1 and logs.unread > 0 and x >= width - 8 then os_state, config_tab = "config", 3 -- журнал
 		elseif y == 1 and x <= 12 then os_state = "clock" -- нажатие на время в шапке
 		else
 			for _, it in ipairs(home_items) do
@@ -4053,9 +4093,9 @@ end
 function ui.run()
 	X.setup() -- первый запуск: ключ сети и ник
 	redraw()
+	send("get_state") -- сразу узнать, что играет, и получить плейлист
 	local ticker = os.startTimer(0.25)
-	while true do
-		local event, p1, p2, p3 = pull()
+	local function onEvent(event, p1, p2, p3)
 		if event == "redraw_os" then redraw()
 		elseif event == "timer" and p1 == ticker then
 			if config.scroll_text then
@@ -4068,6 +4108,7 @@ function ui.run()
 			checkLogs()
 			X.acc.watch()
 			if os_state == "bettertab" then X.bt.tick() end
+			X.bt.watch()
 			if ai.cmd_rid and os.clock() - (ai.cmd_at or 0) > 8 then ai.cmdResult({ ok = false, err = "no answer from the " .. (ai.cmd_what or "storage computer") }) end
 			if os_state == "alot" then
 				if alot.loading and os.clock() - alot.req_at > 6 then alot.loading, alot.err = false, "No answer from the storage computer" end
@@ -4086,10 +4127,6 @@ function ui.run()
 				send(hold.dir > 0 and "vol_up" or "vol_down", { step = hold.n < 6 and 1 or (hold.n < 16 and 2 or 4) })
 				hold_timer = os.startTimer(0.08)
 			end
-		elseif (event == "http_success" or event == "http_failure") and ai.pending and p1 == ai.pending then
-			if event == "http_success" then ai.onResponse(true, nil, p2) else ai.onResponse(false, p2, p3) end
-			redraw()
-			ticker = os.startTimer(0.25) -- команды ИИ могли делать блокирующие запросы и съесть наш таймер
 		elseif event == "mouse_up" then hold, dragging_vol = nil, false
 		elseif event == "mouse_drag" and dragging_vol then setVolFromX(p2)
 		elseif event == "mouse_scroll" and os_state == "meatshow" and meat_tab == 2 and meat_pick then
@@ -4105,6 +4142,9 @@ function ui.run()
 		elseif event == "mouse_scroll" and os_state == "alot" and alot.tab < 3 and not alot.sel then
 			alot.scroll = math.min(math.max(0, alot.total - alot.vis()), math.max(0, alot.scroll + p1 * 3))
 			alot.need = true
+			redraw()
+		elseif event == "mouse_scroll" and os_state == "alot" and alot.tab == 4 then
+			alot.chest_top = math.max(0, (alot.chest_top or 0) + p1)
 			redraw()
 		elseif event == "mouse_scroll" and os_state == "bettertab" then
 			X.bt.wheel(p1)
@@ -4130,6 +4170,34 @@ function ui.run()
 			ticker = os.startTimer(0.25)
 		end
 	end
+	local function uiLoop()
+		local last_err
+		while true do
+			local event, p1, p2, p3 = pull()
+			local ok, err = pcall(onEvent, event, p1, p2, p3)
+			if not ok then
+				if err == "Terminated" then error(err, 0) end
+				if tostring(err) ~= last_err then -- одна и та же ошибка не забивает журнал и не выкидывает на стол по кругу
+					last_err = tostring(err)
+					os_state, selected, in_search_result = "home", nil, false
+					addLog("warn", "ui", last_err)
+				end
+				pcall(redraw)
+				ticker = os.startTimer(0.25)
+			end
+		end
+	end
+	local function aiLoop()
+		while true do
+			local event, url, a, b = os.pullEvent()
+			if (event == "http_success" or event == "http_failure") and ai.pending and url == ai.pending then
+				local ok, err = pcall(ai.onResponse, event == "http_success", event == "http_failure" and a or nil, event == "http_success" and a or b)
+				if not ok then ai.cq, ai.pending = nil, nil; ai.add("err", tostring(err)) end
+				os.queueEvent("redraw_os")
+			end
+		end
+	end
+	parallel.waitForAny(uiLoop, aiLoop)
 end
 
 return ui

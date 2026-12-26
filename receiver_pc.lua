@@ -1,21 +1,14 @@
 -- RECEIVER: музыка (колонки) + MeatShow (мониторы) в одной программе.
 -- Колонки и мониторы по отдельности необязательны, но хоть что-то из них должно быть.
 -- Сеть игрока: тот же ключ, что на телефоне и главном ПК (спросит один раз при первом запуске)
-local net_ok, net = pcall(require, "burgernet") -- если файла нет, работаем в открытой сети, а не падаем
-if net_ok then net.ensure() else print("burgernet.lua not found: open network mode"); sleep(2) end
+local net = require("burgernet")
+net.ensure()
 
-local api_base_url = "https://ipod-2to6magyna-uc.a.run.app/"
-local version = "2.1"
 local images_dir = "Things"   -- сюда СКАЧИВАЮТСЯ картинки с телефона; искать же картинки можно в нескольких папках (см. imageDirs)
 local config_file = "meatshow_config.dat" -- здесь запоминается масштаб (меняется с телефона / главного ПК)
 local monitor_scale = 1       -- масштаб текста мониторов (0.5 = мельче, 5 = крупнее)
-if fs.exists(config_file) then
-	local f = io.open(config_file, "r")
-	if f then
-		local t = textutils.unserialise(f:read("*a")); f:close()
-		if type(t) == "table" and tonumber(t.scale) and t.scale >= 0.5 and t.scale <= 5 then monitor_scale = t.scale end
-	end
-end
+local saved = net.load(config_file)
+if type(saved) == "table" and tonumber(saved.scale) and saved.scale >= 0.5 and saved.scale <= 5 then monitor_scale = saved.scale end
 
 local speakers = { peripheral.find("speaker") }
 local monitors = { peripheral.find("monitor") }
@@ -25,8 +18,10 @@ local gpu, gdisp = nil, nil
 local function detectGpu() -- (пере)определить DirectGPU: блок можно убирать и ставить на ходу
 	local g = peripheral.find("directgpu")
 	if g then
+		local old = net.load("gpu_display.dat") -- дисплей прошлого запуска: без удаления они копятся в видеокарте
+		if type(old) == "number" then pcall(g.removeDisplay, old) end
 		local ok, d = pcall(g.autoDetectAndCreateDisplay)
-		if ok and type(d) == "number" then gpu, gdisp = g, d; return end
+		if ok and type(d) == "number" then gpu, gdisp = g, d; net.save("gpu_display.dat", d); return end
 	end
 	gpu, gdisp = nil, nil
 end
@@ -57,9 +52,6 @@ local show_mode = 1                    -- 1: статично, 2: раз в ми
 local intervals = { [2] = 60, [3] = 5 }
 local current_image, images, ready = nil, {}, true
 
--- Пауза в работе, чтобы Lua не "зависал" на долгом расчёте ("Too long without yielding")
-local function yield() os.queueEvent("receiver_yield"); os.pullEvent("receiver_yield") end
-
 local function status(...)
 	term.clear(); term.setCursorPos(1, 1)
 	for _, line in ipairs({ ... }) do print(line) end
@@ -85,7 +77,7 @@ local function b64(data) -- DirectGPU принимает JPEG в Base64
 		local n = a * 65536 + (b or 0) * 256 + (c or 0)
 		local c1, c2, c3, c4 = math.floor(n / 262144) % 64, math.floor(n / 4096) % 64, math.floor(n / 64) % 64, n % 64
 		out[#out + 1] = B64:sub(c1 + 1, c1 + 1) .. B64:sub(c2 + 1, c2 + 1) .. (b and B64:sub(c3 + 1, c3 + 1) or "=") .. (c and B64:sub(c4 + 1, c4 + 1) or "=")
-		if #out % 3000 == 0 then yield() end
+		if #out % 3000 == 0 then net.yield() end
 	end
 	return table.concat(out)
 end
@@ -258,9 +250,18 @@ local function fetchImage(m)
 	local data = h.readAll(); h.close()
 	if not data or #data < 200 or #data > 3 * 1024 * 1024 then return "bad picture size" end
 	local path = fs.combine(images_dir, name)
+	-- место на диске: сначала удаляем свои же старые скачанные картинки (чужие файлы не трогаем)
+	local fetched = net.load("fetched.dat") or {}
+	for i = #fetched, 1, -1 do if fetched[i] == path then table.remove(fetched, i) end end
+	if fs.exists(path) then fs.delete(path) end
+	while #fetched > 0 and fs.getFreeSpace(images_dir) < #data + 4096 do fs.delete(table.remove(fetched, 1)) end
 	local f = fs.open(path, "wb")
 	if not f then return "cannot save the picture" end
-	f.write(data); f.close()
+	local ok = pcall(f.write, data)
+	f.close()
+	if not ok then fs.delete(path); return "not enough disk space on the screen computer" end
+	fetched[#fetched + 1] = path
+	net.save("fetched.dat", fetched)
 	if m.show then renderImage(path) end
 	return nil, name
 end
@@ -277,8 +278,7 @@ local function handleShow(m)
 	elseif c == "set_scale" and tonumber(m.scale) and m.scale >= 0.5 and m.scale <= 5 then
 		monitor_scale = math.floor(m.scale * 2 + 0.5) / 2
 		for _, mon in ipairs(monitors) do mon.setTextScale(monitor_scale) end
-		local f = io.open(config_file, "w")
-		if f then f:write(textutils.serialise({ scale = monitor_scale })); f:close() end
+		net.save(config_file, { scale = monitor_scale })
 		if not sleeping then restoreMonitors() end
 	elseif c == "next_image" then nextImage(1)
 	elseif c == "prev_image" then nextImage(-1)
@@ -293,12 +293,11 @@ end
 local function handleMusic(m)
 	if m.command == "reboot" then os.reboot() elseif m.command == "shutdown" then os.shutdown() end
 
-	local was_sleeping = sleeping
+	local was_sleeping, was_playing = sleeping, playing
 	sleeping = m.sleeping or false
 	if sleeping then
 		playing, track = false, nil
-		stopSpeakers()
-		if not was_sleeping then blankMonitors() end
+		if not was_sleeping then stopSpeakers(); blankMonitors() end
 	else
 		playing = m.playing and true or false
 		now_playing = m.now_playing
@@ -311,7 +310,7 @@ local function handleMusic(m)
 			track.started = false -- при продолжении снова выровняемся по t0
 		end
 		if not playing then
-			stopSpeakers()
+			if was_playing then stopSpeakers() end -- только при переходе: сообщение повторяется каждые 5 с
 			if not m.paused then track = nil end -- остановка: освобождаем память
 		end
 		if was_sleeping then restoreMonitors() end
@@ -319,18 +318,42 @@ local function handleMusic(m)
 	os.queueEvent("receiver_update") -- будит audioLoop (в т.ч. из ожидания колонки)
 end
 
+-- Команды экранов выполняются отдельно: пока качается картинка, команды музыки не теряются
+local show_jobs = {}
+local function showLoop()
+	while true do
+		local m = table.remove(show_jobs, 1)
+		if m then pcall(handleShow, m) else os.pullEvent("show_job") end
+	end
+end
+
 local function netLoop()
 	while true do
 		local _, message, protocol = rednet.receive()
 		if type(message) == "table" then
 			if protocol == "burger_alert" then
-				if message.cmd == "beep" then
-					for _, sp in ipairs(speakers) do
-						for _, p in ipairs({ 12, 16, 19 }) do pcall(sp.playNote, "bell", 3, p) end
-					end
-				end
-			elseif protocol == "music_sync" then handleMusic(message)
-			elseif protocol == "meatshow_channel" and has_screen then handleShow(message) end
+				if message.cmd == "beep" then net.chime(speakers) end
+			elseif protocol == "music_sync" then pcall(handleMusic, message)
+			elseif protocol == "meatshow_channel" and has_screen then
+				show_jobs[#show_jobs + 1] = message
+				os.queueEvent("show_job")
+			end
+		end
+	end
+end
+
+-- Колонки, мониторы и видеокарту можно ставить и убирать на ходу
+local function deviceLoop()
+	while true do
+		local ev = os.pullEvent()
+		if ev == "peripheral" or ev == "peripheral_detach" then
+			speakers = { peripheral.find("speaker") }
+			if has_screen then
+				detectGpu()
+				monitors = { peripheral.find("monitor") }
+				for _, mm in ipairs(monitors) do mm.setTextScale(monitor_scale) end
+				if not sleeping then restoreMonitors() end
+			end
 		end
 	end
 end
@@ -351,64 +374,28 @@ local function slideLoop()
 			if not sleeping then nextImage(1); broadcastShowState() end
 			schedule()
 		elseif ev == "slide_reschedule" then schedule()
-		elseif ev == "monitor_resize" and not sleeping then restoreMonitors()
-		elseif ev == "peripheral" or ev == "peripheral_detach" then -- поставили / убрали видеокарту или монитор
-			detectGpu()
-			monitors = { peripheral.find("monitor") }
-			for _, mm in ipairs(monitors) do mm.setTextScale(monitor_scale) end
-			if not sleeping then restoreMonitors() end
-		end
+		elseif ev == "monitor_resize" and not sleeping then restoreMonitors() end
 	end
-end
-
--- Декодирование кусками по 4 КБ с паузами между ними
-local function decodeChunk(decoder, chunk)
-	local buffer, n = {}, 0
-	for i = 1, #chunk, 4096 do
-		local part = decoder(chunk:sub(i, i + 4095))
-		for j = 1, #part do n = n + 1; buffer[n] = part[j] end
-		yield()
-	end
-	return buffer
-end
-
--- Почему сервер не отдал трек: читаем код и текст ответа. "too_long" - сервер конвертации не берёт такие длинные видео.
--- Повторять запрос в этом случае бессмысленно. Точные слова ошибки неизвестны, поэтому проверяем несколько признаков;
--- сам текст ответа (до 60 символов) показываем в плеере, чтобы было видно, что именно сказал сервер.
-local function classifyFailure(err, resp)
-	local code, body = nil, ""
-	if type(resp) == "table" then
-		if resp.getResponseCode then local ok, c = pcall(resp.getResponseCode); if ok then code = c end end
-		if resp.readAll then local ok, b = pcall(resp.readAll); if ok and type(b) == "string" then body = b:sub(1, 200) end end
-		if resp.close then pcall(resp.close) end
-	end
-	local text = (tostring(err or "") .. " " .. body):lower()
-	local kind = "failed"
-	if code == 429 or text:find("rate limit", 1, true) or text:find("too many", 1, true) then kind = "busy"
-	elseif code == 413 or text:find("too long", 1, true) or text:find("too large", 1, true) or text:find("too big", 1, true) or text:find("duration", 1, true)
-		or text:find("longer than", 1, true) or text:find("exceed", 1, true) or text:find("max length", 1, true) or text:find("length", 1, true) then kind = "too_long" end
-	local shown = body:gsub("[%c]", " "):gsub("%s+", " ")
-	shown = (code and ("HTTP " .. code .. (shown ~= "" and ": " or "")) or "") .. shown:sub(1, 60)
-	return kind, shown
 end
 
 -- Аудио: трек скачивается целиком; main_pc называет момент старта (t0), и все устройства стартуют вместе.
 -- Позиция сверяется с t0 при старте, паузе и перемотке; в остальное время трек просто играет подряд.
+local notice -- ошибка загрузки: остаётся на экране, а не затирается "Receiver active"
 local function audioLoop()
 	while true do
-		if not sleeping and playing and now_playing then
+		if not sleeping and playing and now_playing and #speakers > 0 then
 			local tr = track -- своя ссылка: пока мы ждём, handleMusic может обнулить track (стоп/скип)
-			if not tr or tr.seq ~= seq then
+			if not tr or tr.seq ~= seq or tr.id ~= now_playing.id then -- id: после перезапуска main_pc номера идут заново
 				local t = now_playing
-				tr = { seq = seq }
-				track = tr
+				tr = { seq = seq, id = t.id }
+				track, notice = tr, nil
 				status("Loading...", tostring(t.name or ""), tostring(t.artist or ""))
 				-- Сервер может отказать, когда все компьютеры качают трек одновременно: повторяем с паузой
 				local handle, err, resp, kind, shown
 				for attempt = 1, 4 do
-					handle, err, resp = http.get({ url = api_base_url .. "?v=" .. version .. "&id=" .. textutils.urlEncode(tostring(t.id)), binary = true })
+					handle, err, resp = http.get({ url = net.trackUrl(t.id), binary = true })
 					if handle or not (playing and seq == tr.seq) then break end
-					kind, shown = classifyFailure(err, resp)
+					kind, shown = net.classify(err, resp)
 					if kind == "too_long" then break end -- слишком длинное видео: повторы не помогут
 					status("Retrying...", tostring(t.name or ""), "attempt " .. attempt .. " of 4")
 					sleep(1 + math.random() * 2)
@@ -418,17 +405,17 @@ local function audioLoop()
 					pcall(handle.close)
 					status("Now Playing:", tostring(t.name or ""), tostring(t.artist or ""))
 				elseif kind == "too_long" then
-					status("Video too long", tostring(t.name or ""), "not supported by the server")
+					notice = { "Video too long", tostring(t.name or ""), "not supported by the server" }
 					-- track остаётся (без данных): до следующего трека запрос не повторяется
 				else
-					status("Network error", tostring(t.name or ""), (shown and shown ~= "") and shown or nil)
+					notice = { "Network error", tostring(t.name or ""), shown }
 					if track == tr then track = nil end -- следующее сообщение main_pc запустит загрузку заново
 				end
 			end
 			if tr.data and tr.pos < #tr.data then
-				local my_seq = tr.seq
+				local function current() return playing and not sleeping and track == tr and seq == tr.seq and now_playing and now_playing.id == tr.id end
 				local decoder = require("cc.audio.dfpwm").make_decoder()
-				while playing and not sleeping and seq == my_seq and track == tr and tr.pos < #tr.data do
+				while current() and tr.pos < #tr.data do
 					local exp = t0 and (os.epoch("utc") - t0) / 1000 -- где сейчас должен быть звук по часам main_pc
 					if not exp then break end -- main_pc ещё не назвал время старта: ждём
 					if (not tr.started or resync) and exp < -lat then
@@ -448,58 +435,27 @@ local function audioLoop()
 						if tr.pos >= #tr.data then break end
 						local chunk = tr.data:sub(tr.pos + 1, tr.pos + 16384)
 						tr.pos = tr.pos + #chunk
-						local buffer = decodeChunk(decoder, chunk)
-						local fn = {}
-						for i, speaker in ipairs(speakers) do
-							fn[i] = function()
-								while not speaker.playAudio(buffer, volume) do
-									os.pullEvent()
-									if resync or not playing or sleeping or seq ~= my_seq then return end
-								end
-							end
-						end
-						local ok, err = pcall(parallel.waitForAll, table.unpack(fn))
-						if not ok then
-							if err == "Terminated" then error(err, 0) end
-							break
-						end
+						local buffer = net.decode(decoder, chunk)
+						if not net.play(speakers, buffer, volume, function() return resync or not current() end) then break end
 						if tr.align_ms then -- меряем реальную задержку и подстраиваем lat, чтобы звук совпадал с main_pc
 							local measured = (os.epoch("utc") - tr.align_ms) / 1000
 							lat = math.max(0.05, math.min(1.5, lat * 0.5 + measured * 0.5))
 							tr.align_ms = nil
 						end
-						yield()
+						net.yield()
 					end
 				end
 			end
 		end
 		if sleeping then status("System in Standby...")
 		elseif track and track.data and not playing and now_playing then status("Paused", tostring(now_playing.name or ""))
+		elseif notice and playing then status(table.unpack(notice))
 		else status("Receiver active...", "Waiting for commands...") end
 		os.pullEvent("receiver_update")
 	end
 end
 
--- Сигнал "я жив" раз в 10 секунд и отчёт об аварии: их показывает журнал в Config -> Logs
-local who = os.getComputerLabel() or ("receiver #" .. os.getComputerID())
-local function beatLoop()
-	while true do
-		pcall(rednet.broadcast, { who = who, role = "receiver" }, "burger_beat")
-		sleep(10)
-	end
-end
-
 status("Receiver active...")
-local tasks = { netLoop, beatLoop }
-if #speakers > 0 then tasks[#tasks + 1] = audioLoop end
-if has_screen then tasks[#tasks + 1] = slideLoop end
-local ok, err = pcall(parallel.waitForAny, table.unpack(tasks))
-if not ok then
-	if err == "Terminated" then error(err, 0) end
-	term.setBackgroundColor(colors.black); term.setTextColor(colors.red); term.clear(); term.setCursorPos(1, 1)
-	print("FATAL: " .. tostring(err))
-	while true do -- сообщаем об аварии, пока кто-нибудь не вмешается
-		pcall(rednet.broadcast, { who = who, role = "receiver", level = "fatal", msg = tostring(err):sub(1, 120) }, "burger_log")
-		sleep(30)
-	end
-end
+local tasks = { netLoop, deviceLoop, audioLoop }
+if has_screen then tasks[#tasks + 1] = slideLoop; tasks[#tasks + 1] = showLoop end
+net.serve("receiver", table.unpack(tasks))

@@ -1,9 +1,6 @@
 -- Сначала сеть игрока (ключ) - до любого rednet
 local net = require("burgernet")
-
-local api_base_url = "https://ipod-2to6magyna-uc.a.run.app/"
-local version = "2.1"
-local ui = nil 
+local ui = nil
 
 local playing = false 
 local looping = 1     
@@ -19,6 +16,8 @@ local track = nil
 local paused, pause_pos = false, 0 
 local play_t0, cur_dur = nil, nil  
 local needs_next_chunk = 0
+local fails = 0             -- подряд неудачных загрузок
+local send_list = true      -- приложить плейлист к следующей рассылке (он большой, поэтому не в каждой)
 local lat_ms, measure_next = 300, true 
 local flush_gen = 0       
 
@@ -30,32 +29,19 @@ end
 local has_modem = false
 peripheral.find("modem", function(name) rednet.open(name); has_modem = true end)
 
-local function put(x, y, text, fg, bg)
-	if bg then term.setBackgroundColor(bg) end
-	if fg then term.setTextColor(fg) end
-	term.setCursorPos(x, y); term.write(text)
-end
-
 -- === Плейлист (с чисткой мусора) ===
 local default_playlist = {}
-
--- "2:05 · Автор" -> "Автор" (разделитель бывает 1 байт \183 или UTF-8 \194\183 / \226\128\162)
-local function cleanArtist(a)
-	a = tostring(a or "")
-	a = a:gsub("^%d+:%d%d[%s\183\194]*", ""):gsub("^\226\128\162%s*", "")
-	return a
-end
 
 -- Оставляем только {id, name, artist}; из id убираем хвосты вроде "&t=728s"
 local function cleanItem(item)
 	local id = tostring(item and item.id or ""):match("^[%w_%-]+")
 	if not id then return nil end
-	return { id = id, name = tostring(item.name or "Unknown"), artist = cleanArtist(item.artist) }
+	return { id = id, name = tostring(item.name or "Unknown"), artist = net.cleanArtist(item.artist) }
 end
 
 local function savePlaylist()
-	local f = io.open("playlist.dat", "w")
-	if f then f:write(textutils.serialise(default_playlist)); f:close() end
+	net.save("playlist.dat", default_playlist)
+	send_list = true
 end
 
 local function addToPlaylist(item) -- без дублей
@@ -65,31 +51,34 @@ local function addToPlaylist(item) -- без дублей
 	table.insert(default_playlist, item)
 end
 
-local function loadPlaylist()
-	if fs.exists("playlist.dat") then
-		local f = io.open("playlist.dat", "r")
-		if f then
-			local t = textutils.unserialise(f:read("*a")); f:close()
-			if type(t) == "table" then for _, v in ipairs(t) do addToPlaylist(v) end end
-		end
-	end
-	if #default_playlist == 0 then
-	end
-	savePlaylist()
+for _, v in ipairs(net.load("playlist.dat") or {}) do addToPlaylist(v) end
+
+-- Громкость, повтор и очередь переживают перезагрузку (после неё музыка стоит, Play продолжает)
+local saved_state = ""
+local st = net.load("music_state.dat")
+if type(st) == "table" then
+	volume, looping = tonumber(st.volume) or volume, tonumber(st.looping) or looping
+	queue, now_playing = type(st.queue) == "table" and st.queue or {}, st.now
 end
-loadPlaylist()
+local function saveState()
+	local data = { volume = volume, looping = looping, queue = queue, now = now_playing }
+	local text = textutils.serialise(data, { allow_repetitions = true })
+	if text ~= saved_state then saved_state = text; net.save("music_state.dat", data) end
+end
 
 local err_kind, err_text -- причина последней ошибки загрузки (для плеера в ОС)
 
 local function broadcastState(cmd)
 	local msg = {
 		playing = playing, now_playing = now_playing, queue = queue, looping = looping,
-		volume = volume, sleeping = sleeping, default_playlist = default_playlist,
+		volume = volume, sleeping = sleeping, default_playlist = send_list and default_playlist or nil,
 		play_seq = play_seq, command = cmd, loading = is_loading, err = is_error, err_kind = is_error and err_kind or nil, err_text = is_error and err_text or nil,
 		paused = paused, pause_pos = pause_pos, t0 = play_t0, dur = cur_dur
 	}
+	send_list = false
 	if has_modem then rednet.broadcast(msg, "music_sync") end
 	if ui then ui.sync(msg) end -- главный ПК видит то же состояние, что и телефон
+	saveState()
 end
 
 local function finish() -- после любого действия: разослать состояние, перерисовать, разбудить аудио
@@ -100,27 +89,6 @@ end
 local function stopSpeakers()
 	for _, sp in ipairs(speakers) do sp.stop() end
 	os.queueEvent("playback_stopped")
-end
-
--- Пауза в работе, чтобы Lua не "зависал" на долгом расчёте ("Too long without yielding")
-local function yield() os.queueEvent("main_yield"); os.pullEvent("main_yield") end
-
--- Декодирование кусками по 4 КБ с паузами между ними
-local function decodeChunk(decoder, chunk)
-	local buffer, n = {}, 0
-	for i = 1, #chunk, 4096 do
-		local part = decoder(chunk:sub(i, i + 4095))
-		for j = 1, #part do n = n + 1; buffer[n] = part[j] end
-		yield()
-	end
-	return buffer
-end
-
--- Звуковой сигнал (таймер): играем ноты на всех колонках
-local function chime()
-	for _, sp in ipairs(speakers) do
-		for _, p in ipairs({ 12, 16, 19 }) do pcall(sp.playNote, "bell", 3, p) end
-	end
 end
 
 -- === Громкость: точность до процента ===
@@ -135,7 +103,28 @@ end
 
 local function startTrack(item)
 	stopSpeakers()
+	fails = 0
 	playing, paused, is_error, playing_id, now_playing = true, false, false, nil, item
+end
+
+local function refill() for _, it in ipairs(default_playlist) do queue[#queue + 1] = it end end
+
+-- Трек закончился (failed = его нельзя проиграть): что играет дальше
+local function advance(failed)
+	if failed or not (looping == 2 or (looping == 1 and #queue == 0)) then
+		if looping == 1 and not failed then queue[#queue + 1] = now_playing end
+		if looping == 3 and #queue == 0 then refill() end
+		now_playing = table.remove(queue, 1)
+		if not now_playing then playing, is_loading = false, false end
+	end
+	playing_id, track, play_t0, cur_dur = nil, nil, nil, nil
+end
+
+-- Номер трека в списке: телефон мог нажать по списку, который уже успел измениться
+local function locate(list, m)
+	local i, id = m.index, m.item and m.item.id
+	if i and list[i] and (not id or list[i].id == id) then return i end
+	for k, it in ipairs(list) do if id and it.id == id then return k end end
 end
 
 local function curPos() -- текущая позиция трека в секундах
@@ -196,12 +185,13 @@ function handlers.seek_to(m) if m.pos then seekTo(m.pos) end end
 
 function handlers.skip()
 	if now_playing == nil and #queue == 0 then return end
-	is_error, paused = false, false
-	if looping == 3 and #queue == 0 then for _, it in ipairs(default_playlist) do table.insert(queue, it) end end
+	local resume = playing or paused -- Skip на паузе тоже запускает следующий трек
+	is_error, paused, fails = false, false, 0
+	if looping == 3 and #queue == 0 then refill() end
 	if playing then stopSpeakers() end
 	if #queue > 0 then
 		if looping == 1 and now_playing then table.insert(queue, now_playing) end
-		now_playing = table.remove(queue, 1)
+		now_playing, playing = table.remove(queue, 1), resume
 	else
 		now_playing, playing, is_loading = nil, false, false
 	end
@@ -217,13 +207,9 @@ function handlers.play_now(m)
 	local item = m.item
 	if not item then return end
 	local items = expand(item)
-	if items == item.playlist_items then
-		startTrack(items[1])
-		queue = {}
-		for i = 2, #items do table.insert(queue, items[i]) end
-	else
-		startTrack(item)
-	end
+	if not items[1] then return end
+	startTrack(items[1])
+	if items == item.playlist_items then queue = { table.unpack(items, 2) } end
 end
 
 function handlers.play_next(m)
@@ -244,18 +230,15 @@ function handlers.add_to_playlist(m)
 end
 
 function handlers.remove_from_playlist(m)
-	if m.index and default_playlist[m.index] then
-		table.remove(default_playlist, m.index)
-		savePlaylist()
-	end
+	local i = locate(default_playlist, m)
+	if i then table.remove(default_playlist, i); savePlaylist() end
 end
 
 function handlers.play_playlist(m) -- играть плейлист с выбранного трека до конца
-	local item = m.index and default_playlist[m.index]
-	if not item then return end
-	startTrack(item)
-	queue = {}
-	for i = m.index + 1, #default_playlist do table.insert(queue, default_playlist[i]) end
+	local i = locate(default_playlist, m)
+	if not i then return end
+	startTrack(default_playlist[i])
+	queue = { table.unpack(default_playlist, i + 1) }
 end
 
 function handlers.shuffle_playlist() -- играть весь плейлист в случайном порядке
@@ -271,24 +254,21 @@ function handlers.shuffle_playlist() -- играть весь плейлист �
 end
 
 function handlers.queue_play(m) -- сыграть выбранный трек из очереди сейчас
-	local item = m.index and table.remove(queue, m.index)
-	if item then startTrack(item) end
+	local i = locate(queue, m)
+	if i then startTrack(table.remove(queue, i)) end
 end
 
 function handlers.remove_from_queue(m)
-	if m.index and queue[m.index] then table.remove(queue, m.index) end
+	local i = locate(queue, m)
+	if i then table.remove(queue, i) end
 end
 
 function handlers.clear_queue() queue = {} end
 
--- === Команды с телефона ===
-local function remoteControlLoop()
+-- === Команды: с телефона и из своего интерфейса (один путь: событие local_control) ===
+local function controlLoop()
 	while true do
-		local ev, p1, p2, p3 = os.pullEvent()
-		if ev == "rednet_message" then p3 = net.fix(p3, p2) end -- снять метку ключа сети (nil = чужое сообщение)
-		local message
-		if ev == "rednet_message" and p3 == "music_control" then message = p2
-		elseif ev == "local_control" then message = p1 end
+		local _, message = os.pullEvent("local_control")
 		if type(message) == "table" then
 			local action = message.action
 			if action == "standby" then
@@ -296,8 +276,10 @@ local function remoteControlLoop()
 				stopSpeakers()
 			elseif action == "wakeup" then
 				sleeping = false
+			elseif action == "get_state" then -- устройство только что включилось
+				send_list = true
 			elseif not sleeping and handlers[action] then
-				handlers[action](message)
+				pcall(handlers[action], message) -- кривое сообщение не должно ронять музыку
 			end
 
 			if action == "reboot" or action == "shutdown" then
@@ -311,6 +293,13 @@ local function remoteControlLoop()
 	end
 end
 
+local function remoteLoop()
+	while true do
+		local _, message = rednet.receive("music_control")
+		if type(message) == "table" then os.queueEvent("local_control", message) end
+	end
+end
+
 -- === Аудио ===
 local function audioLoop()
 	while true do
@@ -318,12 +307,12 @@ local function audioLoop()
 			local this_id = now_playing.id
 			if playing_id ~= this_id then
 				playing_id = this_id
-				last_download_url = api_base_url .. "?v=" .. version .. "&id=" .. textutils.urlEncode(tostring(playing_id))
+				last_download_url = net.trackUrl(this_id)
 				needs_next_chunk = 1
-				track, play_t0, cur_dur, paused = nil, nil, nil, false
+				track, play_t0, cur_dur, paused, is_error = nil, nil, nil, false, false
 				play_seq = play_seq + 1
-				http.request({ url = last_download_url, binary = true })
 				is_loading = true
+				http.request({ url = last_download_url, binary = true })
 				broadcastState()
 				os.queueEvent("audio_update")
 			elseif track and needs_next_chunk == 1 then
@@ -334,56 +323,28 @@ local function audioLoop()
 					if track.pos == 0 and play_t0 and os.epoch("utc") < play_t0 - lat_ms then
 						sleep(0.05) -- ждём общий момент старта: все устройства начинают одновременно
 					elseif track.pos >= #track.data then
-						-- трек закончился
-						if looping == 2 or (looping == 1 and #queue == 0) then
-							playing_id = nil
-						elseif looping == 1 then
-							table.insert(queue, now_playing)
-							now_playing = table.remove(queue, 1)
-							playing_id = nil
-						elseif looping == 3 then -- закончилась очередь: заново ставим весь плейлист
-							if #queue == 0 then for _, it in ipairs(default_playlist) do table.insert(queue, it) end end
-							now_playing = table.remove(queue, 1)
-							playing_id = nil
-						elseif #queue > 0 then
-							now_playing = table.remove(queue, 1)
-							playing_id = nil
-						else
-							now_playing, playing, playing_id = nil, false, nil
-							is_loading, is_error = false, false
-						end
-						track, play_t0, cur_dur = nil, nil, nil
+						advance()
 						broadcastState()
 						needs_next_chunk = 0
 						break
 					else
-						local t_start, gen0 = os.epoch("utc"), flush_gen
+						local t_start, gen = os.epoch("utc"), flush_gen
 						local chunk = track.data:sub(track.pos + 1, track.pos + 16384)
 						track.pos = track.pos + #chunk
-						local buffer = decodeChunk(decoder, chunk)
-
-						local fn, gen = {}, gen0
-						for i, speaker in ipairs(speakers) do
-							fn[i] = function()
-								while not speaker.playAudio(buffer, volume) do
-									os.pullEvent()
-									if flush_gen ~= gen or not playing or sleeping or playing_id ~= this_id then return end
-								end
-							end
-						end
-
-						local ok, err = pcall(parallel.waitForAll, table.unpack(fn))
-						if not ok and err == "Terminated" then error(err, 0) end
+						local buffer = net.decode(decoder, chunk)
+						local ok = net.play(speakers, buffer, volume, function()
+							return flush_gen ~= gen or not playing or sleeping or playing_id ~= this_id
+						end)
 						if not ok or not playing or sleeping or playing_id ~= this_id then
 							if not ok then is_error = true end -- только реальная ошибка, а не стоп/скип/пауза
 							needs_next_chunk = 2
 							break
 						end
-						if measure_next then -- первый кусок после старта/перемотки: меряем реальную задержку
+						if measure_next and flush_gen == gen then -- первый кусок после старта/перемотки: меряем реальную задержку
 							measure_next = false
 							lat_ms = math.max(50, math.min(1500, math.floor(lat_ms * 0.5 + (os.epoch("utc") - t_start) * 0.5)))
 						end
-						yield()
+						net.yield()
 					end
 				end
 				os.queueEvent("audio_update")
@@ -394,117 +355,60 @@ local function audioLoop()
 end
 
 -- === HTTP (загрузка треков) ===
--- Почему сервер не отдал трек: читаем код и текст ответа. "too_long" - сервер конвертации не берёт такие длинные видео.
--- Повторять запрос в этом случае бессмысленно. Точные слова ошибки неизвестны, поэтому проверяем несколько признаков;
--- сам текст ответа (до 60 символов) показываем в плеере, чтобы было видно, что именно сказал сервер.
-local function classifyFailure(err, resp)
-	local code, body = nil, ""
-	if type(resp) == "table" then
-		if resp.getResponseCode then local ok, c = pcall(resp.getResponseCode); if ok then code = c end end
-		if resp.readAll then local ok, b = pcall(resp.readAll); if ok and type(b) == "string" then body = b:sub(1, 200) end end
-		if resp.close then pcall(resp.close) end
-	end
-	local text = (tostring(err or "") .. " " .. body):lower()
-	local kind = "failed"
-	if code == 429 or text:find("rate limit", 1, true) or text:find("too many", 1, true) then kind = "busy"
-	elseif code == 413 or text:find("too long", 1, true) or text:find("too large", 1, true) or text:find("too big", 1, true) or text:find("duration", 1, true)
-		or text:find("longer than", 1, true) or text:find("exceed", 1, true) or text:find("max length", 1, true) or text:find("length", 1, true) then kind = "too_long" end
-	local shown = body:gsub("[%c]", " "):gsub("%s+", " ")
-	shown = (code and ("HTTP " .. code .. (shown ~= "" and ": " or "")) or "") .. shown:sub(1, 60)
-	return kind, shown
-end
-
 local function httpLoop()
+	local prefix = net.API .. "&id="
 	while true do
 		local event, url, handle, resp = os.pullEvent()
 		if event == "http_success" then
 			if url == last_download_url then
-				is_loading = false
+				is_loading, fails = false, 0
 				local data = handle.readAll()
 				handle.close()
 				track = { data = data, pos = 0 } -- с начала; перемотка идёт через seek
-				cur_dur = math.floor(#data / BPS) -- длина трека известна сразу
+				cur_dur = math.floor(#data / BPS)
 				play_t0 = os.epoch("utc") + 1000 -- общий момент старта: за 1 с receiver'ы успевают загрузить трек
 				broadcastState()
 				os.queueEvent("audio_update")
-			elseif type(url) == "string" and url:find(api_base_url, 1, true) == 1 and url:find("&id=", 1, true) then
+			elseif type(url) == "string" and url:find(prefix, 1, true) == 1 then
 				handle.close() -- запоздавший ответ на уже пропущенный трек
 			end
 		elseif event == "http_failure" and url == last_download_url then
-			is_loading, is_error, playing, playing_id = false, true, false, nil
-			err_kind, err_text = classifyFailure(handle, resp)
-			broadcastState() -- телефон, receiver'ы и свой интерфейс узнают об ошибке
+			err_kind, err_text = net.classify(handle, resp)
+			fails = fails + 1
+			if err_kind ~= "too_long" and fails <= 2 then -- сеть или сервер занят: ещё две попытки
+				sleep(2 * fails)
+				if url == last_download_url then playing_id = nil end
+			elseif err_kind == "too_long" and #queue > 0 and fails <= 3 then
+				advance(true) -- слишком длинное видео не остановит всю очередь
+			else
+				is_loading, is_error, playing, playing_id = false, true, false, nil
+			end
+			broadcastState()
 			os.queueEvent("audio_update")
 		end
 	end
 end
 
--- Ответы сервера склада (приложение Alot) -> интерфейс главного ПК
-local function alotLoop()
+-- Всё остальное из сети (склад, BetterTab, MeatShow, профиль, журнал) -> интерфейс главного ПК
+local function netLoop()
 	while true do
-		local _, message = rednet.receive("alot_res")
-		if type(message) == "table" and ui then ui.alot(message) end
-	end
-end
-
--- Ответы BetterTab (список игроков и панель здоровья) -> интерфейс главного ПК
-local function tabLoop()
-	while true do
-		local _, message = rednet.receive("tab_res")
-		if type(message) == "table" and ui then ui.tab(message) end
-	end
-end
-
--- Профиль игрока (ник, аватар, цвета, настройки): синхронизация с телефоном
-local function profileLoop()
-	while true do
-		local _, _, message, protocol = os.pullEvent("rednet_message")
-		protocol = net.fix(protocol, message) -- снять метку ключа сети (nil = чужое сообщение)
-		if type(message) == "table" and ui then
-			if protocol == "profile_sync" then ui.profile(message)
-			elseif protocol == "profile_req" then ui.profileReq(message) end
+		local _, message, protocol = rednet.receive()
+		if protocol == "burger_alert" then
+			if type(message) == "table" and message.cmd == "beep" then net.chime(speakers) end
+		elseif protocol ~= "music_sync" and protocol ~= "music_control" and ui then
+			ui.net(message, protocol)
 		end
 	end
 end
 
--- Сигналы с телефона (таймер, если у телефона нет колонки)
-local function alertLoop()
-	while true do
-		local _, message = rednet.receive("burger_alert")
-		if type(message) == "table" and message.cmd == "beep" then chime() end
-	end
-end
-
--- Состояние MeatShow от receiver'а -> интерфейс главного ПК
-local function meatStateLoop()
-	while true do
-		local _, message = rednet.receive("meatshow_state")
-		if type(message) == "table" and ui then ui.meat(message) end
-	end
-end
-
--- Сигнал "я жив" раз в 10 секунд; сообщения журнала от других компьютеров -> Config -> Logs
-local who = os.getComputerLabel() or ("main #" .. os.getComputerID())
--- Раз в 5 секунд повторяем состояние: receiver, пропустивший сообщение (например, время старта), догонит
+-- Раз в 5 секунд повторяем состояние (и во время "стоп"), чтобы receiver, пропустивший сообщение, догнал
 local function stateLoop()
+	local n = 0
 	while true do
 		sleep(5)
-		if playing or paused then broadcastState() end
-	end
-end
-
-local function beatLoop()
-	while true do
-		pcall(rednet.broadcast, { who = who, role = "main" }, "burger_beat")
-		sleep(10)
-	end
-end
-
-local function logLoop()
-	while true do
-		local _, _, message, protocol = os.pullEvent("rednet_message")
-		protocol = net.fix(protocol, message) -- снять метку ключа сети (nil = чужое сообщение)
-		if (protocol == "burger_log" or protocol == "burger_beat") and type(message) == "table" and ui then ui.log(message, protocol) end
+		n = n + 1
+		if n % 6 == 0 then send_list = true end
+		broadcastState()
 	end
 end
 
@@ -531,14 +435,6 @@ ui = require("burgeroc")({
 })
 
 broadcastState()
-local ok, err = pcall(parallel.waitForAny, ui.run, audioLoop, httpLoop, remoteControlLoop, meatStateLoop, alertLoop, alotLoop, tabLoop, profileLoop, beatLoop, logLoop, stateLoop)
+local ok, err = pcall(net.serve, "main", function() ui.run() end, audioLoop, httpLoop, controlLoop, remoteLoop, netLoop, stateLoop)
 term.redirect(parent)
-if not ok then
-	if err == "Terminated" then error(err, 0) end
-	term.setBackgroundColor(colors.black); term.setTextColor(colors.red); term.clear(); term.setCursorPos(1, 1)
-	print("FATAL: " .. tostring(err))
-	while true do -- сообщаем об аварии, пока кто-нибудь не вмешается
-		pcall(rednet.broadcast, { who = who, role = "main", level = "fatal", msg = tostring(err):sub(1, 120) }, "burger_log")
-		sleep(30)
-	end
-end
+if not ok then error(err, 0) end

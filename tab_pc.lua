@@ -11,12 +11,11 @@
 -- BetterTab общий для всех игроков и не использует ключ сети: tab_req / tab_res открыты (список игроков и аватары видят все).
 -- Reboot/Sleep из ОС и запись в журнал работают только если на этом компьютере вручную задан ключ: burgernet <ключ>
 -- (необязательно; без ключа сервер просто отвечает на запросы и ничего не рассылает в сети игрока).
-local net_ok, net = pcall(require, "burgernet")
-local KEYED = net_ok and net.isSet() and net.key() ~= ""
+local net = require("burgernet")
+local KEYED = net.isSet() and net.key() ~= ""
 
 local VERSION = "1.1"
 if not os.getComputerLabel() then pcall(os.setComputerLabel, "BetterTab") end -- имя в журнале (Config -> Logs)
-local who = os.getComputerLabel() or ("tab #" .. os.getComputerID())
 
 -- === Модемы ===
 local opened = false
@@ -36,19 +35,9 @@ end
 
 -- === Аватары игроков (общие для всех: каждый рисует свой в Config -> My avatar) ===
 local AV_FILE = "tab_avatars.dat"
-local avatars = {}
-do
-	if fs.exists(AV_FILE) then
-		local f = fs.open(AV_FILE, "r")
-		local t = f and textutils.unserialise(f.readAll() or "")
-		if f then f.close() end
-		if type(t) == "table" then avatars = t end
-	end
-end
-local function saveAvatars()
-	local f = fs.open(AV_FILE, "w")
-	if f then f.write(textutils.serialise(avatars)); f.close() end
-end
+local avatars = net.load(AV_FILE)
+if type(avatars) ~= "table" then avatars = {} end
+local function saveAvatars() net.save(AV_FILE, avatars) end
 
 -- === Разбор SNBT (текст, который печатает /data get) ===
 local SUFFIX = { b = true, B = true, s = true, S = true, l = true, L = true, f = true, F = true, d = true, D = true }
@@ -398,13 +387,6 @@ local function serve()
 	end
 end
 
-local function beat()
-	while true do
-		pcall(rednet.broadcast, { who = who, role = "tab", sleeping = sleeping }, "burger_beat")
-		sleep(10)
-	end
-end
-
 local function status()
 	term.setBackgroundColor(colors.black); term.setTextColor(colors.white)
 	term.clear(); term.setCursorPos(1, 1)
@@ -430,15 +412,4 @@ local function control()
 end
 
 status()
-
-local ok, err = pcall(function()
-	if KEYED then parallel.waitForAny(serve, beat, control) else serve() end
-end)
-if not ok then
-	if err == "Terminated" then error(err, 0) end
-	term.setTextColor(colors.red); print("FATAL: " .. tostring(err))
-	while true do
-		if KEYED then pcall(rednet.broadcast, { who = who, role = "tab", level = "fatal", msg = tostring(err):sub(1, 120) }, "burger_log") end
-		sleep(30)
-	end
-end
+if KEYED then net.serve("tab", serve, control) else serve() end

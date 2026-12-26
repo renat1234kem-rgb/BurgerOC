@@ -4,8 +4,9 @@
 -- Положи как startup.lua на этот компьютер. Нужен модем (для телефона — беспроводной или проводной в сети).
 
 -- Сеть игрока: тот же ключ, что на телефоне и главном ПК (спросит один раз при первом запуске)
-local net_ok, net = pcall(require, "burgernet") -- если файла нет, работаем в открытой сети, а не падаем
-if net_ok then net.ensure() else print("burgernet.lua not found: open network mode"); sleep(2) end
+local net = require("burgernet")
+net.ensure()
+local ulower = net.lower -- поиск "алмаз" находит "Алмаз"
 
 local EXPORT_DIR = "up" -- сторона МОСТА (не компьютера!), где стоит сундук/бочка для кнопки Get: up, down, north, south, east, west
 -- Если бочка подключена к сети проводных модемов вместе с мостом, можно указать её имя в сети, например "minecraft:barrel_0".
@@ -41,39 +42,6 @@ print("RS Bridge (RS):  " .. (bridges.rs and "found" or "not found"))
 print("Export side: " .. EXPORT_DIR)
 print("")
 
--- Длина строки в байтах: в этой сборке (мод Unicode) оператор # на строке с русскими буквами может считать символы
-local function blen(s)
-	local n = #s
-	while s:byte(n + 1) do n = n + 1 end
-	return n
-end
-
--- Нижний регистр с русскими буквами (string.lower их не понимает): поиск "алмаз" находит "Алмаз"
-local function ulower(s)
-	local out, i, n = {}, 1, blen(s)
-	while i <= n do
-		local b = s:byte(i)
-		if b < 128 then
-			local j = i
-			while j < n and s:byte(j + 1) < 128 do j = j + 1 end
-			out[#out + 1] = s:sub(i, j):lower()
-			i = j + 1
-		elseif b == 208 and i < n then
-			local c = s:byte(i + 1)
-			if c >= 144 and c <= 159 then out[#out + 1] = string.char(208, c + 32)     -- А-П -> а-п
-			elseif c >= 160 and c <= 175 then out[#out + 1] = string.char(209, c - 32) -- Р-Я -> р-я
-			elseif c == 129 then out[#out + 1] = string.char(209, 145)                  -- Ё -> ё
-			else out[#out + 1] = s:sub(i, i + 1) end
-			i = i + 2
-		else
-			local l = b >= 240 and 4 or (b >= 224 and 3 or (b >= 192 and 2 or 1))
-			out[#out + 1] = s:sub(i, i + l - 1)
-			i = i + l
-		end
-	end
-	return table.concat(out)
-end
-
 local names = {} -- словарь русских названий (необязательный)
 if fs.exists(NAMES_FILE) then
 	local f = loadfile(NAMES_FILE)
@@ -99,21 +67,14 @@ if fs.exists(NAMES_TSV) then
 	end
 end
 
-local ledger = {} -- { ["minecraft:iron_ingot"] = 64 }: вынули через сервер и ещё не вернули
-if fs.exists(LEDGER_FILE) then
-	local f = fs.open(LEDGER_FILE, "r")
-	if f then
-		local t = textutils.unserialise(f.readAll()); f.close()
-		if type(t) == "table" then ledger = t end
-	end
-end
+local ledger = net.load(LEDGER_FILE) -- { ["minecraft:iron_ingot"] = 64 }: вынули через сервер и ещё не вернули
+if type(ledger) ~= "table" then ledger = {} end
 local function ledgerAdd(name, n)
 	name = tostring(name or "")
 	if name == "" then return end
 	local v = math.max(0, (ledger[name] or 0) + n)
 	ledger[name] = v > 0 and v or nil
-	local f = fs.open(LEDGER_FILE, "w")
-	if f then f.write(textutils.serialise(ledger)); f.close() end
+	net.save(LEDGER_FILE, ledger)
 end
 
 -- Вызвать первый существующий метод из списка (у разных версий мода имена различаются)
@@ -349,15 +310,6 @@ local function handle(m)
 	return res
 end
 
--- Сигнал "я жив" раз в 10 секунд и отчёт об аварии: их показывает журнал в Config -> Logs
-local who = os.getComputerLabel() or ("alot #" .. os.getComputerID())
-local function beatLoop()
-	while true do
-		pcall(rednet.broadcast, { who = who, role = "alot" }, "burger_beat")
-		sleep(10)
-	end
-end
-
 local function serverLoop()
 	while true do
 		local sender, m = rednet.receive("alot_req")
@@ -380,13 +332,4 @@ local function powerLoop()
 	end
 end
 
-local ok, err = pcall(parallel.waitForAny, serverLoop, beatLoop, powerLoop)
-if not ok then
-	if err == "Terminated" then error(err, 0) end
-	term.setTextColor(colors.red)
-	print("FATAL: " .. tostring(err))
-	while true do
-		pcall(rednet.broadcast, { who = who, role = "alot", level = "fatal", msg = tostring(err):sub(1, 120) }, "burger_log")
-		sleep(30)
-	end
-end
+net.serve("alot", serverLoop, powerLoop)
