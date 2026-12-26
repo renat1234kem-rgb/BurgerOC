@@ -861,6 +861,14 @@ local function drawRemote()
 	local state_text = c.err and (c.err_kind == "too_long" and "TOO LONG" or (c.err_kind == "busy" and "BUSY" or "ERROR")) or (c.loading and "LOADING" or (c.paused and "PAUSED" or (c.playing and "PLAYING" or "STOPPED")))
 	drawCenteredText(L, 5, R, 5, state_text .. " | " .. loop_texts[(c.looping or 0) + 1], colors.gray, colors.lightGray)
 
+	-- телефон не слышит главный ПК: без этого кнопки молча не работают, поэтому пишем прямо и подсказываем причину
+	if not opts.dispatch and os.clock() - (c.link_at or -99) > 15 and os.clock() - (ui.started or 0) > 6 then
+		paintutils.drawFilledBox(L, RR.box1, R, RR.box2, colors.lightGray)
+		drawCenteredText(L, 3, R, 3, "No link with main PC", colors.red, colors.lightGray)
+		drawCenteredText(L, 4, R, 4, net.stats.last and "Other net key heard!" or "Check modem and range", colors.black, colors.lightGray)
+		drawCenteredText(L, 5, R, 5, "My key: " .. (net.tag() ~= "" and net.tag() or "none"), colors.gray, colors.lightGray)
+	end
+
 	-- время трека: прошло / длина / осталось
 	local pos, dur = trackPos(), c.dur
 	if dur and pos > dur then pos = dur end
@@ -4094,6 +4102,7 @@ function ui.run()
 	X.setup() -- первый запуск: ключ сети и ник
 	redraw()
 	send("get_state") -- сразу узнать, что играет, и получить плейлист
+	ui.started = os.clock()
 	local ticker = os.startTimer(0.25)
 	local function onEvent(event, p1, p2, p3)
 		if event == "redraw_os" then redraw()
