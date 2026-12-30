@@ -1,7 +1,7 @@
 -- update.lua: поставить или обновить BurgerOC на этом компьютере прямо с GitHub.
 -- Первый раз:  wget run https://raw.githubusercontent.com/renat1234kem-rgb/BurgerOC/main/update.lua <роль>
 -- Потом:       update          (роль запоминается)
--- Роли: phone, main, receiver, alot, tab. Настройки, плейлист и ключ сети не трогаются.
+-- Роли: phone, main, receiver, alot, tab, tube. Настройки, плейлист и ключ сети не трогаются.
 local BASE = "https://raw.githubusercontent.com/renat1234kem-rgb/BurgerOC/main/"
 local ROLES = { -- первый файл роли сохраняется как startup.lua
 	phone = { "remote.lua", "burgeroc.lua", "burgernet.lua" },
@@ -9,6 +9,7 @@ local ROLES = { -- первый файл роли сохраняется как 
 	receiver = { "receiver_pc.lua", "burgernet.lua" },
 	alot = { "alot_pc.lua", "burgernet.lua" },
 	tab = { "tab_pc.lua", "burgernet.lua" },
+	tube = { "tube_pc.lua", "app_tube.lua", "burgernet.lua" },
 }
 local ROLE_FILE = ".burger_role"
 
@@ -17,10 +18,11 @@ if not role and fs.exists(ROLE_FILE) then
 	local f = fs.open(ROLE_FILE, "r"); role = f.readAll(); f.close()
 end
 local files = ROLES[role]
-if not files then print("Usage: update <phone|main|receiver|alot|tab>"); return end
+if not files then print("Usage: update <phone|main|receiver|alot|tab|tube>"); return end
 
 -- сначала скачиваем всё: если хоть один файл не пришёл, ничего не меняем
 local wanted, got, need = { "update.lua", table.unpack(files) }, {}, 0
+if role ~= "tube" and fs.exists("app_tube.lua") then wanted[#wanted + 1] = "app_tube.lua" end -- телефон: обновить и приложение
 for _, name in ipairs(wanted) do
 	write(name .. " ... ")
 	local h, err = http.get(BASE .. name, nil, true)

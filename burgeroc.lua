@@ -590,8 +590,20 @@ local function pairSide(x, y, y1, y2, odd) -- 1 = левая кнопка пар
 	if x >= a[1] and x <= a[3] then return 1 elseif x >= b[1] and x <= b[3] then return 2 end
 end
 
+-- === Внешние приложения: файл app_*.lua рядом с ОС добавляет плитку (без файла ничего не меняется) ===
+;(function()
+	ui.ext = {}
+	for _, f in ipairs(fs.list("")) do
+		if f:match("^app_.+%.lua$") then
+			local ok, app = pcall(function() return dofile(f)() end)
+			if ok and type(app) == "table" and app.state then ui.ext[app.state] = app; config.tile[app.state] = app.color end
+		end
+	end
+end)()
+
 local home_items = (function() -- плитки рабочего стола; последний неполный ряд по центру
 	local list = { { "burgerfy", "Burgerfy" }, { "meatshow", "MeatShow" }, { "bai", "B.AI" }, { "alot", "Alot" }, { "bettertab", "Better Tab" }, { "config", "Config" } }
+	for state, app in pairs(ui.ext) do list[#list + 1] = { state, app.name } end
 	local cols = wide and 3 or 2
 	local rows = math.ceil(#list / cols)
 	local avail = width - 4
@@ -600,6 +612,7 @@ local home_items = (function() -- плитки рабочего стола; по
 	local gap = math.floor((avail - cols * bw) / (cols - 1))
 	local H = height - 1 -- строки 2..height
 	local bh, gapY = 5, 1
+	if not wide and rows > 3 then bh = 3 end
 	if wide then
 		bh = math.floor((H - (rows - 1) - 1) / rows)
 		if bh % 2 == 0 then bh = bh - 1 end
@@ -3790,7 +3803,8 @@ local app_of = { home = "desktop", clock = "desktop", burgerfy = "burgerfy", mea
 local function redraw()
 	cur_bg = config.bg[app_of[os_state]] or colors.black
 	cur_bar = nil
-	if os_state == "burgerfy" then ({ drawRemote, drawSearch, drawPlaylist, drawQueue })[tab]()
+	if ui.ext[os_state] then ui.ext[os_state].draw()
+	elseif os_state == "burgerfy" then ({ drawRemote, drawSearch, drawPlaylist, drawQueue })[tab]()
 	else ({ welcome = drawWelcome, home = drawHome, clock = drawClock, meatshow = drawMeatShow, config = drawConfig, bai = drawBAI, bai_load = drawBAILoad, alot = drawAlot, bettertab = function() X.bt.draw() end })[os_state]() end
 	if opts.margin then opts.margin(cur_bar or cur_bg, cur_bg) end
 end
@@ -3829,6 +3843,12 @@ function ui.net(m, protocol) -- сообщение из сети для инте
 	if type(m) ~= "table" then return end
 	local h = ({ music_sync = ui.sync, meatshow_state = ui.meat, alot_res = ui.alot, tab_res = ui.tab,
 		profile_sync = ui.profile, profile_req = ui.profileReq })[protocol]
+	for state, app in pairs(ui.ext) do
+		if app.net(m, protocol) then
+			if os_state == state then os.queueEvent("redraw_os") end
+			return
+		end
+	end
 	if h then h(m)
 	elseif protocol == "burger_log" or protocol == "burger_beat" then ui.log(m, protocol) end
 end
@@ -4085,10 +4105,12 @@ local function handleClick(x, y)
 					if it.state == "meatshow" then meat_sel, meat_pick = nil, false; meatSend({ command = "get_state" }) end -- узнать реальное состояние экранов
 					if it.state == "alot" then alot.open() end
 					if it.state == "bettertab" then X.bt.open() end
+					if ui.ext[it.state] then ui.ext[it.state].open() end
 					break
 				end
 			end
 		end
+	elseif ui.ext[os_state] then ui.ext[os_state].click(x, y)
 	elseif os_state == "clock" then clickClock(x, y)
 	elseif os_state == "burgerfy" then clickBurgerfy(x, y)
 	elseif os_state == "meatshow" then clickMeat(x, y)
@@ -4138,6 +4160,7 @@ function ui.run()
 			end
 		elseif event == "mouse_up" then hold, dragging_vol = nil, false
 		elseif event == "mouse_drag" and dragging_vol then setVolFromX(p2)
+		elseif event == "mouse_scroll" and ui.ext[os_state] then ui.ext[os_state].scroll(p1); redraw()
 		elseif event == "mouse_scroll" and os_state == "meatshow" and meat_tab == 2 and meat_pick then
 			meat_scroll = math.max(0, meat_scroll + p1)
 			redraw()
